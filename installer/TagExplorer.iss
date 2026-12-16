@@ -20,6 +20,8 @@ PrivilegesRequired=admin
 #endif
 AppName=TagExplorer
 AppVersion={#AppVersion}
+VersionInfoVersion={#AppVersion}.0
+VersionInfoTextVersion={#AppVersion}
 AppPublisher=Solverg
 DefaultDirName={autopf}\TagExplorer
 DisableDirPage=yes
@@ -35,7 +37,11 @@ UninstallDisplayIcon={app}\TagExplorer.exe
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+#ifdef TestMode
+CloseApplications=no
+#else
 CloseApplications=yes
+#endif
 RestartApplications=no
 
 [Tasks]
@@ -46,9 +52,11 @@ Source: "{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 
+#ifndef TestMode
 [Icons]
 Name: "{autoprograms}\TagExplorer"; Filename: "{app}\TagExplorer.exe"; WorkingDir: "{app}"
 Name: "{autodesktop}\TagExplorer"; Filename: "{app}\TagExplorer.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+#endif
 
 [Run]
 Filename: "{app}\TagExplorer.exe"; Description: "Launch TagExplorer"; Flags: postinstall nowait skipifsilent unchecked; Check: not StartedByBridge

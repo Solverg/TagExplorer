@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from core.tags import split_filename
+
 
 INVALID_FILENAME_CHARS = frozenset('<>:"/\\|?*')
 WINDOWS_RESERVED_NAMES = frozenset(
@@ -163,8 +165,7 @@ def unique_path(target_path: Path, reserved_targets: set[str] | None = None, *, 
     """Return a validated non-existing sibling path not already reserved by a plan."""
     reserved_targets = reserved_targets or set()
     directory = target_path.parent
-    stem = target_path.name if is_directory else target_path.stem
-    suffix = "" if is_directory else target_path.suffix
+    stem, suffix = split_filename(target_path, is_directory=is_directory)
     counter = 2
 
     while True:

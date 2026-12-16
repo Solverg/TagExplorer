@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from core.file_ops import FileIdentity
 from core.tags import normalize_tags
 
 logger = logging.getLogger(__name__)
@@ -26,6 +27,7 @@ THUMBNAIL_CACHE_MAX_BYTES = 5 * 1024 * 1024 * 1024
 THUMBNAIL_CACHE_MAX_ROWS = 500_000
 THUMBNAIL_PRUNE_INTERVAL_SECONDS = 60
 THUMBNAIL_ACCESS_TOUCH_INTERVAL_SECONDS = 5 * 60
+ThumbnailWrite = tuple[str, bytes] | tuple[str, bytes, FileIdentity]
 CacheRecordRow = tuple[
     str,
     str,
@@ -104,7 +106,8 @@ def _restrict_windows_path(path: Path, *, is_dir: bool) -> None:
             f"{principal}:{permission}",
         ],
         capture_output=True,
-        text=True,
+        encoding="oem",  # icacls uses the Windows console code page even in Python UTF-8 mode.
+        errors="replace",
         check=False,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
@@ -465,6 +468,17 @@ class FileCache:
             self._ensure_files_columns(conn)
             self._ensure_thumbnails_table(conn)
             self._ensure_thumbnail_columns(conn)
+            # Invalidate atomically with the metadata update, including in-place edits.
+            conn.execute("""
+                CREATE TRIGGER IF NOT EXISTS invalidate_changed_thumbnail
+                AFTER UPDATE ON files
+                WHEN OLD.device_id IS NOT NEW.device_id OR OLD.inode IS NOT NEW.inode
+                  OR OLD.size IS NOT NEW.size OR OLD.modified_time_ns IS NOT NEW.modified_time_ns
+                  OR OLD.modified_time IS NOT NEW.modified_time
+                BEGIN
+                    DELETE FROM thumbnails WHERE path = NEW.path;
+                END
+            """)
             self._migrate_inline_thumbnails(conn)
             self._delete_orphan_thumbnails(conn)
             conn.execute("CREATE INDEX IF NOT EXISTS idx_files_folder ON files(folder)")
@@ -557,6 +571,13 @@ class FileCache:
             (now, now),
         )
 
+        # Clear migrated copies so reopening cannot restore an invalidated thumbnail.
+        conn.execute("""
+            UPDATE files SET thumbnail = NULL
+            WHERE thumbnail IS NOT NULL
+              AND EXISTS (SELECT 1 FROM thumbnails WHERE thumbnails.path = files.path)
+        """)
+
     def _delete_orphan_thumbnails(self, conn: sqlite_engine.Connection) -> None:
         conn.execute(
             """
@@ -576,7 +597,7 @@ class FileCache:
     def _update_thumbnail(self, path: str, blob: bytes, *, allow_recovery: bool) -> None:
         self._update_thumbnails_batch([(path, blob)], allow_recovery=allow_recovery)
 
-    def update_thumbnails_batch(self, thumbnails: list[tuple[str, bytes]]) -> None:
+    def update_thumbnails_batch(self, thumbnails: list[ThumbnailWrite]) -> None:
         """Update thumbnail blobs in one transaction."""
         if not thumbnails:
             return
@@ -584,13 +605,21 @@ class FileCache:
 
     def _update_thumbnails_batch(
         self,
-        thumbnails: list[tuple[str, bytes]],
+        thumbnails: list[ThumbnailWrite],
         *,
         allow_recovery: bool,
     ) -> None:
         conn = self._conn()
         now = time.time()
-        data = [(blob, len(blob), now, now, path) for path, blob in thumbnails]
+        data = []
+        for item in thumbnails:
+            path, blob = item[:2]
+            # A delayed worker must not overwrite a newer scan's thumbnail.
+            expected = item[2] if len(item) == 3 else None
+            version = expected or FileIdentity()
+            data.append((blob, len(blob), now, now, path, expected is None,
+                         version.size, version.modified_time_ns,
+                         self._file_id_to_db(version.device_id), self._file_id_to_db(version.inode)))
         try:
             conn.executemany(
                 """
@@ -598,6 +627,7 @@ class FileCache:
                 SELECT path, ?, ?, ?, ?
                 FROM files
                 WHERE path = ?
+                  AND (? OR (size IS ? AND modified_time_ns IS ? AND device_id IS ? AND inode IS ?))
                 ON CONFLICT(path) DO UPDATE SET
                     thumbnail = excluded.thumbnail,
                     bytes = excluded.bytes,
@@ -755,16 +785,17 @@ class FileCache:
     def update_file(self, file_info: dict[str, Any]) -> None:
         self.update_files_batch([file_info])
 
-    def update_files_batch(self, records: list[dict[str, Any]]) -> None:
+    def update_files_batch(self, records: list[dict[str, Any]], *, refresh_thumbnails: bool = False) -> None:
         if not records:
             return
-        self._update_files_batch(records, allow_recovery=True)
+        self._update_files_batch(records, allow_recovery=True, refresh_thumbnails=refresh_thumbnails)
 
     def _update_files_batch(
         self,
         records: list[dict[str, Any]],
         *,
         allow_recovery: bool,
+        refresh_thumbnails: bool,
     ) -> None:
         conn = self._conn()
         data: list[CacheRecordRow] = []
@@ -786,7 +817,8 @@ class FileCache:
             )
 
         try:
-            self._delete_replaced_file_thumbnails(conn, data)
+            if refresh_thumbnails:
+                conn.executemany("DELETE FROM thumbnails WHERE path = ?", ((row[0],) for row in data))
             conn.executemany(
                 """
                 INSERT INTO files(
@@ -816,14 +848,14 @@ class FileCache:
                 ) from exc
             if allow_recovery and self._is_recoverable_database_error(exc):
                 self._recover_and_recreate(exc)
-                self._update_files_batch(records, allow_recovery=False)
+                self._update_files_batch(records, allow_recovery=False, refresh_thumbnails=refresh_thumbnails)
                 return
             raise
         except sqlite_engine.DatabaseError as exc:
             self._rollback_quietly(conn)
             if allow_recovery and self._is_recoverable_database_error(exc):
                 self._recover_and_recreate(exc)
-                self._update_files_batch(records, allow_recovery=False)
+                self._update_files_batch(records, allow_recovery=False, refresh_thumbnails=refresh_thumbnails)
                 return
             raise
 
@@ -852,59 +884,6 @@ class FileCache:
         if os.name == "nt" and value == 0:
             return None
         return value + (1 << 64) if value < 0 else value
-
-    def _delete_replaced_file_thumbnails(
-        self,
-        conn: sqlite_engine.Connection,
-        records: list[CacheRecordRow],
-    ) -> None:
-        """Drop thumbnails only when persisted file identity changed."""
-        incoming_identity = {
-            path: (device_id, inode)
-            for (
-                path,
-                _folder,
-                _filename,
-                _tags,
-                _modified_time,
-                _file_type,
-                _size,
-                _modified_time_ns,
-                device_id,
-                inode,
-            ) in records
-            if device_id is not None and inode is not None
-        }
-        if not incoming_identity:
-            return
-
-        paths_to_clear: list[str] = []
-        paths = list(incoming_identity)
-        for offset in range(0, len(paths), 500):
-            chunk = paths[offset : offset + 500]
-            placeholders = ", ".join("?" for _ in chunk)
-            cursor = conn.execute(
-                f"""
-                SELECT f.path, f.device_id, f.inode
-                FROM files AS f
-                INNER JOIN thumbnails AS t ON t.path = f.path
-                WHERE f.path IN ({placeholders})
-                  AND f.device_id IS NOT NULL
-                  AND f.inode IS NOT NULL
-                """,
-                chunk,
-            )
-            for row in cursor.fetchall():
-                new_identity = incoming_identity[row["path"]]
-                old_identity = (row["device_id"], row["inode"])
-                if old_identity != new_identity:
-                    paths_to_clear.append(row["path"])
-
-        if paths_to_clear:
-            conn.executemany(
-                "DELETE FROM thumbnails WHERE path = ?",
-                [(path,) for path in paths_to_clear],
-            )
 
     def delete_missing(self, folder: Path, current_paths: set[str]) -> None:
         folder_text = folder.resolve().as_posix()

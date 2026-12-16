@@ -131,6 +131,7 @@ class TagEditDialog(QDialog):
 
         input_row = QHBoxLayout()
         self.tag_input = QLineEdit()
+        self.tag_input.installEventFilter(self)
         self.tag_input.setPlaceholderText(tr("Enter new tag"))
         self.add_button = QPushButton(tr("Add"))
         self.add_button.clicked.connect(self._add_tag)
@@ -300,15 +301,28 @@ class TagEditDialog(QDialog):
             self.chips_layout.addWidget(badge)
         self.chips_layout.addStretch(1)
 
-    def _add_tag(self) -> None:
+    def eventFilter(self, watched, event) -> bool:
+        if (watched is self.tag_input and event.type() == QEvent.Type.KeyPress
+                and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+                and self.tag_input.text().strip()):
+            self._add_tag()
+            return True
+        return super().eventFilter(watched, event)
+
+    def accept(self) -> None:
+        if self._add_tag():
+            super().accept()
+
+    def _add_tag(self) -> bool:
+        """Commit any pending input, keeping invalid text available for correction."""
         new_tag = self.tag_input.text().strip()
         if not new_tag:
-            return
+            return True
         try:
             validate_tag_text(new_tag)
         except TagValidationError as exc:
             QMessageBox.warning(self, tr("Invalid tag"), translate_detail(exc))
-            return
+            return False
 
         self.tag_states[new_tag] = 1
         if new_tag not in self.available_tags:
@@ -320,6 +334,7 @@ class TagEditDialog(QDialog):
 
         self._refresh_chips()
         self.tag_input.clear()
+        return True
 
     def _remove_chip(self, tag: str) -> None:
         self.tag_states[tag] = 0

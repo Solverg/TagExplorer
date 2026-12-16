@@ -71,10 +71,17 @@ $versionFile = Join-Path $work 'version.txt'
 & $compiler /nologo /target:winexe /platform:x64 "/out:$cleaner" (Join-Path $repo 'installer\BridgeCleaner.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Update cleanup helper compilation failed.' }
 $bridge = Join-Path $output 'TagExplorer.exe'
+$bridgeVersion = Join-Path $work 'BridgeVersion.cs'
+[System.IO.File]::WriteAllText($bridgeVersion, @"
+using System.Reflection;
+[assembly: AssemblyTitle("TagExplorer Update Bridge")]
+[assembly: AssemblyFileVersion("$version.0")]
+[assembly: AssemblyInformationalVersion("$version")]
+"@, [System.Text.Encoding]::ASCII)
 & $compiler /nologo /target:winexe /platform:x64 /reference:System.Windows.Forms.dll /reference:System.Drawing.dll `
     "/win32icon:$(Join-Path $repo 'app.ico')" "/out:$bridge" `
     "/resource:$setup,TagExplorer-Setup.exe" "/resource:$cleaner,BridgeCleaner.exe" "/resource:$versionFile,version.txt" `
-    (Join-Path $repo 'installer\UpdateBridge.cs')
+    $bridgeVersion (Join-Path $repo 'installer\UpdateBridge.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Legacy-compatible update bridge compilation failed.' }
 $bridgeCheck = Start-Process -FilePath $bridge -ArgumentList '--healthcheck' -WindowStyle Hidden -Wait -PassThru
 if ($bridgeCheck.ExitCode -ne 0) { throw 'Update bridge healthcheck failed.' }

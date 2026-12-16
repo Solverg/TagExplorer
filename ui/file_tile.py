@@ -37,7 +37,7 @@ from core.file_ops import (
     safe_rename,
     unique_path,
 )
-from core.cache import FileCache
+from core.cache import FileCache, ThumbnailWrite
 from core.media_safety import read_limited_image, read_limited_video_frame
 from core.tags import TagValidationError, build_tagged_filename, normalize_tags, sort_tags, tag_sort_key
 from ui.file_actions import open_path_with_shell, reveal_path_in_explorer, snapshot_selection
@@ -66,16 +66,19 @@ _icon_cache: dict[str, QPixmap] = {}
 
 class LRUCache:
     def __init__(self, max_size: int = 1000) -> None:
-        self._cache: OrderedDict[str, QImage] = OrderedDict()
+        self._cache: OrderedDict[tuple[str, FileIdentity], QImage] = OrderedDict()
         self._max = max_size
 
-    def get(self, key: str) -> QImage | None:
+    def clear(self) -> None:
+        self._cache.clear()
+
+    def get(self, key: tuple[str, FileIdentity]) -> QImage | None:
         if key not in self._cache:
             return None
         self._cache.move_to_end(key)
         return self._cache[key]
 
-    def put(self, key: str, image: QImage) -> None:
+    def put(self, key: tuple[str, FileIdentity], image: QImage) -> None:
         if key in self._cache:
             self._cache.move_to_end(key)
         self._cache[key] = image
@@ -121,7 +124,7 @@ class TileModel(QAbstractListModel):
         if role == Qt.ItemDataRole.ToolTipRole:
             return record["path"]
         if role == THUMB_ROLE:
-            return self._thumb_cache.get(record["path"])
+            return self._thumb_cache.get(self.thumbnail_key(index.row()))
         if role == Qt.ItemDataRole.UserRole:
             return record
         return None
@@ -145,11 +148,15 @@ class TileModel(QAbstractListModel):
         self._records.extend(records)
         self.endInsertRows()
 
+    def thumbnail_key(self, row: int) -> tuple[str, FileIdentity]:
+        record = self._records[row]
+        return record["path"], FileIdentity.from_record(record) or FileIdentity()
+
     def update_thumbnail(self, path: str, image: QImage) -> None:
         row = self._path_to_row.get(path)
         if row is None:
             return
-        self._thumb_cache.put(path, image)
+        self._thumb_cache.put(self.thumbnail_key(row), image)
         self._dirty_rows.add(row)
         if not self._flush_timer.isActive():
             self._flush_timer.start()
@@ -222,8 +229,8 @@ class ThumbnailRunnable(QRunnable):
 # ---------------------------------------------------------------------------
 
 class ThumbnailManager:
-    def __init__(self, model: TileModel):
-        self._model = model
+    def __init__(self) -> None:
+        self.models: tuple[TileModel, ...] = ()
         self.pool = QThreadPool()
         self.pool.setMaxThreadCount(max(2, min(MAX_IN_FLIGHT, (os.cpu_count() or 4) // 2)))
         self.pool.setExpiryTimeout(5000)
@@ -233,14 +240,43 @@ class ThumbnailManager:
         self._generation = 0
         self._shutdown = False
         self.cache = FileCache()
-        self._pending_thumbnail_blobs: dict[str, bytes] = {}
+        self._pending_thumbnail_blobs: dict[str, ThumbnailWrite] = {}
         self._thumbnail_flush_timer = QTimer()
         self._thumbnail_flush_timer.setSingleShot(True)
         self._thumbnail_flush_timer.setInterval(300)
         self._thumbnail_flush_timer.timeout.connect(self._flush_thumbnail_store)
 
+    def _model_for_path(self, path: str) -> TileModel | None:
+        return next((model for model in self.models if path in model._path_to_row), None)
+
     def request(self, path: str, priority: bool = False) -> None:
-        del path, priority
+        if self._shutdown or path in self._in_flight:
+            return
+        model = self._model_for_path(path)
+        if model is None:
+            return
+        row = model._path_to_row[path]
+        if model._thumb_cache.get(model.thumbnail_key(row)) is not None:
+            return
+        try:
+            blob = self.cache.get_thumbnail(path)
+        except Exception:
+            blob = None
+        if blob:
+            image = QImage.fromData(blob)
+            if not image.isNull():
+                model.update_thumbnail(path, image)
+                return
+
+        if path not in self._queue:
+            if len(self._queue) >= MAX_THUMB_QUEUE:
+                if not priority:
+                    return
+                self._queue.popitem(last=True)
+            self._queue[path] = True
+        if priority:
+            self._queue.move_to_end(path, last=False)
+        self._dispatch()
 
     def cancel_all(self) -> None:
         self._generation += 1
@@ -252,6 +288,10 @@ class ThumbnailManager:
 
     def clear(self) -> None:
         self.cancel_all()
+        self._thumbnail_flush_timer.stop()
+        self._pending_thumbnail_blobs.clear()
+        for model in self.models:
+            model._thumb_cache.clear()
 
     def shutdown(self, wait_ms: int = 5000) -> None:
         self._shutdown = True
@@ -280,19 +320,21 @@ class ThumbnailManager:
 
         self._in_flight.discard(path)
         self._active_workers.pop(path, None)
-        if not self._shutdown and not image.isNull():
-            self._model.update_thumbnail(path, image)
-            self._queue_thumbnail_store(path, image)
+        model = self._model_for_path(path)
+        if not self._shutdown and not image.isNull() and model is not None:
+            model.update_thumbnail(path, image)
+            _, version = model.thumbnail_key(model._path_to_row[path])
+            self._queue_thumbnail_store(path, image, version)
         self._dispatch()
 
-    def _queue_thumbnail_store(self, path: str, image: QImage) -> None:
+    def _queue_thumbnail_store(self, path: str, image: QImage, version: FileIdentity) -> None:
         ba = QByteArray()
         buf = QBuffer(ba)
         if not buf.open(QIODevice.OpenModeFlag.WriteOnly):
             return
         if not image.save(buf, "JPG", 80):
             return
-        self._pending_thumbnail_blobs[path] = bytes(ba.data())
+        self._pending_thumbnail_blobs[path] = (path, bytes(ba.data()), version)
         if len(self._pending_thumbnail_blobs) >= 100:
             self._flush_thumbnail_store()
         elif not self._thumbnail_flush_timer.isActive():
@@ -301,7 +343,7 @@ class ThumbnailManager:
     def _flush_thumbnail_store(self) -> None:
         if not self._pending_thumbnail_blobs:
             return
-        pending = list(self._pending_thumbnail_blobs.items())
+        pending = list(self._pending_thumbnail_blobs.values())
         self._pending_thumbnail_blobs.clear()
         try:
             self.cache.update_thumbnails_batch(pending)
@@ -364,6 +406,25 @@ class _AutoHeightListView(QListView):
     зависело от количества файлов и могло создавать «пустой» скролл.
     """
 
+    exclusive_selection = pyqtSignal()
+
+    def mousePressEvent(self, event) -> None:
+        extend = event.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)
+        if not extend:
+            index = self.indexAt(event.position().toPoint())
+            if (event.button() == Qt.MouseButton.LeftButton
+                    or (event.button() == Qt.MouseButton.RightButton and not self.selectionModel().isSelected(index))):
+                self.exclusive_selection.emit()
+        super().mousePressEvent(event)
+
+    def keyPressEvent(self, event) -> None:
+        if event.modifiers() == Qt.KeyboardModifier.NoModifier and event.key() in (
+            Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up, Qt.Key.Key_Down,
+            Qt.Key.Key_Home, Qt.Key.Key_End, Qt.Key.Key_PageUp, Qt.Key.Key_PageDown, Qt.Key.Key_Space,
+        ):
+            self.exclusive_selection.emit()
+        super().keyPressEvent(event)
+
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -399,7 +460,7 @@ class SectionWidget(QWidget):
     """Заголовок секции + линия + QListView с плитками файлов с возможностью сворачивания."""
 
     file_double_clicked = pyqtSignal(str)   # path
-    selection_changed = pyqtSignal(list)    # list[Path]
+    selection_changed = pyqtSignal()
     context_requested = pyqtSignal(QPoint)
 
     def __init__(self, label: str, shared_thumb_mgr: ThumbnailManager, parent: QWidget | None = None) -> None:
@@ -506,7 +567,7 @@ class SectionWidget(QWidget):
         return self._model
 
     @property
-    def list_view(self) -> QListView:
+    def list_view(self) -> _AutoHeightListView:
         return self._list
 
     def _on_header_clicked(self, event) -> None:
@@ -566,18 +627,14 @@ class SectionWidget(QWidget):
             self.file_double_clicked.emit(record["path"])
 
     def _on_selection(self) -> None:
-        paths = [
-            Path(idx.data(Qt.ItemDataRole.UserRole)["path"])
-            for idx in self._list.selectedIndexes()
-            if idx.data(Qt.ItemDataRole.UserRole)
-        ]
-        self.selection_changed.emit(paths)
+        self.selection_changed.emit()
 
     def _on_context_menu(self, position) -> None:
         index = self._list.indexAt(position)
         if not index.isValid():
             return
-        if not index in self._list.selectedIndexes():
+        if not self._list.selectionModel().isSelected(index):
+            self._list.exclusive_selection.emit()
             self._list.clearSelection()
             self._list.selectionModel().setCurrentIndex(
                 index,
@@ -642,8 +699,7 @@ class FileTileWidget(QWidget):
         super().__init__(parent)
         self._theme_name: ThemeName = DEFAULT_THEME
 
-        self._shared_model = TileModel(self)   # фиктивная модель только для кэша
-        self.thumb_mgr = ThumbnailManager(self._shared_model)
+        self.thumb_mgr = ThumbnailManager()
         self.tags_at_start = False
         self.folder_mode = False
         self._viewer: ImageViewerDialog | None = None
@@ -671,10 +727,16 @@ class FileTileWidget(QWidget):
         self._sec_tagged = SectionWidget("Tagged files", self.thumb_mgr, container)
         self._sec_untagged = SectionWidget("Untagged files", self.thumb_mgr, container)
 
+        self.thumb_mgr.models = (self._sec_tagged.model, self._sec_untagged.model)
         for sec in (self._sec_tagged, self._sec_untagged):
             sec.file_double_clicked.connect(self._open_file_by_path)
             sec.selection_changed.connect(self._on_section_selection)
             sec.context_requested.connect(self._show_context_menu)
+
+        tagged_view = self._sec_tagged.list_view
+        untagged_view = self._sec_untagged.list_view
+        tagged_view.exclusive_selection.connect(untagged_view.clearSelection)
+        untagged_view.exclusive_selection.connect(tagged_view.clearSelection)
 
         self._container_layout.addWidget(self._sec_tagged)
         self._container_layout.addWidget(self._sec_untagged)
@@ -778,7 +840,6 @@ class FileTileWidget(QWidget):
                 batch = self._pending_tagged[self._pending_tagged_index : next_index]
                 self._pending_tagged_index = next_index
                 self._sec_tagged.append_records(batch)
-                self._sync_thumb_manager()
                 continue
 
             if self._pending_untagged_index < len(self._pending_untagged):
@@ -786,7 +847,6 @@ class FileTileWidget(QWidget):
                 batch = self._pending_untagged[self._pending_untagged_index : next_index]
                 self._pending_untagged_index = next_index
                 self._sec_untagged.append_records(batch)
-                self._sync_thumb_manager()
 
         self._apply_pending_scroll_restore()
 
@@ -813,9 +873,6 @@ class FileTileWidget(QWidget):
             self._pending_tagged_index < len(self._pending_tagged)
             or self._pending_untagged_index < len(self._pending_untagged)
         )
-
-    def _sync_thumb_manager(self) -> None:
-        pass  # см. _patch_thumb_manager ниже
 
     def _request_visible_thumbs(self) -> None:
         vp_rect = self._scroll.viewport().rect()
@@ -844,8 +901,8 @@ class FileTileWidget(QWidget):
         self.shutdown()
         super().closeEvent(event)
 
-    def _on_section_selection(self, paths: list[Path]) -> None:
-        self.selection_changed.emit(paths)
+    def _on_section_selection(self) -> None:
+        self.selection_changed.emit(self.selected_paths())
 
     def _get_current_ordered_paths(self) -> list[Path]:
         """Returns all tile paths in current visual section order."""
@@ -1168,73 +1225,3 @@ class FileTileWidget(QWidget):
 
     def _identity_for_path(self, path: Path) -> FileIdentity | None:
         return FileIdentity.from_record(self._records_by_path().get(str(path)))
-
-
-# ---------------------------------------------------------------------------
-# Патч: переопределяем ThumbnailManager чтобы он не зависел от одной модели
-# ---------------------------------------------------------------------------
-
-_original_FileTileWidget_init = FileTileWidget.__init__
-
-
-def _patched_init(self, parent=None):
-    _original_FileTileWidget_init(self, parent)
-
-    mgr = self.thumb_mgr
-    sec_tagged = self._sec_tagged
-    sec_untagged = self._sec_untagged
-
-    def _routed_on_done(generation: int, path: str, image: QImage) -> None:
-        if generation != mgr._generation:
-            return
-
-        mgr._in_flight.discard(path)
-        mgr._active_workers.pop(path, None)
-
-        if not mgr._shutdown and not image.isNull():
-            if sec_tagged.model._path_to_row.get(path) is not None:
-                sec_tagged.model.update_thumbnail(path, image)
-            elif sec_untagged.model._path_to_row.get(path) is not None:
-                sec_untagged.model.update_thumbnail(path, image)
-            mgr._queue_thumbnail_store(path, image)
-
-        mgr._dispatch()
-
-    mgr._on_done = _routed_on_done
-
-    def _routed_request(path: str, priority: bool = False) -> None:
-        if mgr._shutdown or path in mgr._in_flight:
-            return
-
-        in_tagged = sec_tagged.model._thumb_cache.get(path) is not None
-        in_untagged = sec_untagged.model._thumb_cache.get(path) is not None
-        if in_tagged or in_untagged:
-            return
-
-        try:
-            blob = mgr.cache.get_thumbnail(path)
-        except Exception:
-            blob = None
-        if blob:
-            image = QImage.fromData(blob)
-            if not image.isNull():
-                if sec_tagged.model._path_to_row.get(path) is not None:
-                    sec_tagged.model.update_thumbnail(path, image)
-                elif sec_untagged.model._path_to_row.get(path) is not None:
-                    sec_untagged.model.update_thumbnail(path, image)
-                return
-
-        if path not in mgr._queue:
-            if len(mgr._queue) >= MAX_THUMB_QUEUE:
-                if not priority:
-                    return
-                mgr._queue.popitem(last=True)
-            mgr._queue[path] = True
-        if priority:
-            mgr._queue.move_to_end(path, last=False)
-        mgr._dispatch()
-
-    mgr.request = _routed_request
-
-
-FileTileWidget.__init__ = _patched_init

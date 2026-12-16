@@ -105,7 +105,6 @@ class PreviewPanel(QWidget):
             self._selected_preview_path = None
             self._cancel_worker(wait_ms=50)
             self.image_label.setText(tr("Select a single file to preview"))
-            self.image_label.setPixmap(QPixmap())
             self.info_label.setText("")
             self._current_pixmap = None
             return
@@ -113,7 +112,6 @@ class PreviewPanel(QWidget):
         self._cancel_worker(wait_ms=50)
 
         self.image_label.setText(tr("Loading preview..."))
-        self.image_label.setPixmap(QPixmap())
         self.info_label.setText("")
         self._current_pixmap = None
 
@@ -220,4 +218,3 @@ class PreviewPanel(QWidget):
             Qt.TransformationMode.SmoothTransformation,
         )
         self.image_label.setPixmap(scaled)
-        self.image_label.setText("")

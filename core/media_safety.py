@@ -156,11 +156,12 @@ def read_limited_image(path: Path | str, target_size: "QSize | None" = None) -> 
     original_size = reader.size()
     if original_size.isValid():
         _validate_dimensions(original_size.width(), original_size.height(), kind="Image")
-        if target_size is not None:
-            scaled = original_size.scaled(
-                target_size,
-                Qt.AspectRatioMode.KeepAspectRatio,
-            )
+        if (target_size is not None and not target_size.isEmpty()
+                and (original_size.width() > target_size.width()
+                     or original_size.height() > target_size.height())):
+            scaled = original_size.scaled(target_size, Qt.AspectRatioMode.KeepAspectRatio)
+            scaled.setWidth(max(1, scaled.width()))
+            scaled.setHeight(max(1, scaled.height()))
             reader.setScaledSize(scaled)
 
     image = reader.read()

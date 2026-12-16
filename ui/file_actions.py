@@ -32,7 +32,9 @@ def snapshot_selection(
         expected = FileIdentity.from_record(record)
         if expected is None or (expected.inode is None and expected.modified_time_ns is None):
             raise FileOperationError(f"Selection cannot be verified: {path}. Refresh and try again.")
-        snapshot[path] = (check(path, expected), normalize_tags(record.get("tags", [])))
+        # A repeated tag on one item contributes only once to the batch count.
+        tags = normalize_tags(record.get("tags", []))
+        snapshot[path] = (check(path, expected), list(dict.fromkeys(tags)))
     return snapshot
 
 

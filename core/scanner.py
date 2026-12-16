@@ -184,10 +184,11 @@ class FileScanner:
         self,
         folder: Path,
         should_cancel: Callable[[], bool] | None = None,
+        on_error: Callable[[str], None] | None = None,
     ) -> list[dict[str, Any]]:
         """Scan only direct children of `folder` and return file records."""
         records: list[dict[str, Any]] = []
-        for batch in self.iter_scan_directory(folder, should_cancel=should_cancel):
+        for batch in self.iter_scan_directory(folder, should_cancel=should_cancel, on_error=on_error):
             records.extend(batch)
         return records
 
@@ -196,20 +197,28 @@ class FileScanner:
         folder: Path,
         batch_size: int = SCAN_BATCH_SIZE,
         should_cancel: Callable[[], bool] | None = None,
+        on_error: Callable[[str], None] | None = None,
     ) -> Iterator[list[dict[str, Any]]]:
         """Scan direct file children and yield records in bounded batches."""
         records: list[dict[str, Any]] = []
         if not self._is_valid_scan_root(folder):
+            if on_error:
+                on_error(f"Cannot scan '{folder}': folder is unavailable or is a link.")
             return
 
         try:
             with os.scandir(folder) as iterator:
                 for entry in iterator:
                     if should_cancel and should_cancel():
-                        break
-                    if not entry.is_file(follow_symlinks=False):
+                        return
+                    try:
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        record = self._record_from_entry(entry, on_error)
+                    except OSError as exc:
+                        if on_error:
+                            on_error(f"Cannot inspect '{entry.path}': {exc}")
                         continue
-                    record = self._record_from_entry(entry)
                     if record is None:
                         continue
                     records.append(record.to_dict())
@@ -218,6 +227,8 @@ class FileScanner:
                         records = []
         except OSError as exc:
             logger.warning("Could not scan directory %s: %s", folder, exc)
+            if on_error:
+                on_error(f"Cannot scan '{folder}': {exc}")
 
         if records:
             yield records
@@ -228,6 +239,7 @@ class FileScanner:
         force_rescan: bool = False,
         progress_callback: Callable[[int, str], None] | None = None,
         should_cancel: Callable[[], bool] | None = None,
+        on_error: Callable[[str], None] | None = None,
     ) -> list[dict[str, Any]]:
         """Safely scan a directory tree recursively."""
         records: list[dict[str, Any]] = []
@@ -236,6 +248,7 @@ class FileScanner:
             force_rescan=force_rescan,
             progress_callback=progress_callback,
             should_cancel=should_cancel,
+            on_error=on_error,
         ):
             records.extend(batch)
         return records
@@ -247,9 +260,12 @@ class FileScanner:
         progress_callback: Callable[[int, str], None] | None = None,
         should_cancel: Callable[[], bool] | None = None,
         batch_size: int = SCAN_BATCH_SIZE,
+        on_error: Callable[[str], None] | None = None,
     ) -> Iterator[list[dict[str, Any]]]:
         """Scan the tree in batches; force_rescan is retained for compatibility."""
         if not self._is_valid_scan_root(folder):
+            if on_error:
+                on_error(f"Cannot scan '{folder}': folder is unavailable or is a link.")
             logger.error("Directory does not exist or is not a dir: %s", folder)
             return
 
@@ -272,7 +288,13 @@ class FileScanner:
 
             try:
                 stat = os.stat(current_dir, follow_symlinks=False)
-            except OSError:
+            except OSError as exc:
+                if on_error:
+                    on_error(f"Cannot scan '{current_dir}': {exc}")
+                continue
+            if not stat_module.S_ISDIR(stat.st_mode) or self._is_windows_reparse_point(stat):
+                if on_error:
+                    on_error(f"Cannot scan '{current_dir}': folder is unavailable or is a link.")
                 continue
 
             dir_id = (stat.st_dev, stat.st_ino)
@@ -284,14 +306,14 @@ class FileScanner:
                 with os.scandir(current_dir) as iterator:
                     for entry in iterator:
                         if should_cancel and should_cancel():
-                            return []
+                            return
                         try:
                             if entry.is_dir(follow_symlinks=False):
-                                if self._entry_is_reparse_point(entry):
+                                if self._entry_is_reparse_point(entry, on_error):
                                     continue
                                 queue.append(entry.path)
                             elif entry.is_file(follow_symlinks=False):
-                                record = self._record_from_entry(entry)
+                                record = self._record_from_entry(entry, on_error)
                                 if record is None:
                                     continue
                                 record_dict = record.to_dict()
@@ -300,10 +322,12 @@ class FileScanner:
                                 if len(batch) >= batch_size:
                                     yield batch
                                     batch = []
-                        except OSError:
-                            continue
-            except OSError:
-                continue
+                        except OSError as exc:
+                            if on_error:
+                                on_error(f"Cannot inspect '{entry.path}': {exc}")
+            except OSError as exc:
+                if on_error:
+                    on_error(f"Cannot scan '{current_dir}': {exc}")
 
         elapsed = time.perf_counter() - start
         logger.info("Deep scan finished in %.2fs, %d files", elapsed, scanned_files_count)

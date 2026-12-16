@@ -86,39 +86,34 @@ class ScanWorker(QThread):
     def run(self) -> None:
         folder_key = self.folder.resolve().as_posix()
         cache: FileCache | None = None
+        warnings: list[str] = []
+        warning_count = 0
+
+        def record_warning(message: str) -> None:
+            nonlocal warning_count
+            warning_count += 1
+            if len(warnings) < 8:
+                warnings.append(message)
+
+        def finish(records: list[dict[str, Any]]) -> None:
+            if not self._should_cancel():
+                self.finished_scan.emit(self.scan_id, folder_key, records)
+                if warning_count:
+                    self.folder_scan_warnings.emit(self.scan_id, folder_key, warnings, warning_count)
+
         try:
             if self.folder_mode:
                 records = []
-                warnings: list[str] = []
-                warning_count = 0
-
-                def record_warning(message: str) -> None:
-                    nonlocal warning_count
-                    warning_count += 1
-                    if len(warnings) < 8:
-                        warnings.append(message)
-
                 for batch in self.scanner.iter_scan_folders(
                     self.folder, self.recursive_scan, self._should_cancel, on_error=record_warning
                 ):
                     records.extend(batch)
-                if not self._should_cancel():
-                    self.finished_scan.emit(self.scan_id, folder_key, records)
-                    if warning_count:
-                        self.folder_scan_warnings.emit(self.scan_id, folder_key, warnings, warning_count)
+                finish(records)
                 return
             cache = FileCache()
-            warnings = cache.migrate_legacy_scan_caches(self.scanner.cache_dir, self._should_cancel)
-            if warnings and not self._should_cancel():
-                self.cache_migration_warnings.emit(warnings)
-            if self._should_cancel():
-                return
-            if self.force_rescan:
-                if self.recursive_scan:
-                    cache.clear_tree(self.folder)
-                else:
-                    cache.clear_folder(self.folder)
-
+            migration_warnings = cache.migrate_legacy_scan_caches(self.scanner.cache_dir, self._should_cancel)
+            if migration_warnings and not self._should_cancel():
+                self.cache_migration_warnings.emit(migration_warnings)
             if self._should_cancel():
                 return
 
@@ -129,12 +124,14 @@ class ScanWorker(QThread):
                     force_rescan=self.force_rescan,
                     should_cancel=self._should_cancel,
                     batch_size=self.SCAN_DB_BATCH_SIZE,
+                    on_error=record_warning,
                 )
                 if self.recursive_scan
                 else self.scanner.iter_scan_directory(
                     self.folder,
                     should_cancel=self._should_cancel,
                     batch_size=self.SCAN_DB_BATCH_SIZE,
+                    on_error=record_warning,
                 )
             )
 
@@ -149,19 +146,23 @@ class ScanWorker(QThread):
                     record["path"] = normalized_path
                     current_paths.add(normalized_path)
                     to_update.append(record)
-                cache.update_files_batch(to_update)
+                cache.update_files_batch(to_update, refresh_thumbnails=self.force_rescan)
 
             if self._should_cancel():
                 return
 
-            if self.recursive_scan:
-                cache.delete_missing_tree(self.folder, current_paths)
-                records = cache.get_files_under(self.folder)
-            else:
-                cache.delete_missing(self.folder, current_paths)
-                records = cache.get_all_files(self.folder)
-            if not self._should_cancel():
-                self.finished_scan.emit(self.scan_id, folder_key, records)
+            # A failed inspection is not evidence of deletion. Keep those cache rows,
+            # but only display paths that were actually seen in this scan.
+            if not warning_count:
+                delete_missing = cache.delete_missing_tree if self.recursive_scan else cache.delete_missing
+                delete_missing(self.folder, current_paths)
+            records = []
+            if current_paths:
+                get_records = cache.get_files_under if self.recursive_scan else cache.get_all_files
+                records = get_records(self.folder)
+                if warning_count:
+                    records = [record for record in records if record["path"] in current_paths]
+            finish(records)
         except Exception as exc:  # noqa: BLE001
             if not self._should_cancel():
                 self.failed.emit(self.scan_id, folder_key, str(exc))
@@ -491,8 +492,7 @@ class MainWindow(QMainWindow):
         self.file_tile_widget.set_folder_mode(self.folder_mode)
         self._populate_places_tree()
         self._sync_places_selection()
-        paths = self.file_tile_widget.selected_paths() if self._current_view_mode == "tiles" else self.file_list._selected_paths()
-        self.preview_panel.show_selection(paths)
+        self._sync_preview()
         self._update_display_status()
 
     def _apply_theme(
@@ -547,8 +547,8 @@ class MainWindow(QMainWindow):
         self.folder_tree.clicked.connect(self._on_folder_clicked)
         self.tag_panel.filters_changed.connect(self._schedule_filter)
         self.type_filter.filters_changed.connect(self._schedule_filter)
-        self.file_list.selection_changed.connect(self.preview_panel.show_selection)
-        self.file_tile_widget.selection_changed.connect(self.preview_panel.show_selection)
+        self.file_list.selection_changed.connect(self._sync_preview)
+        self.file_tile_widget.selection_changed.connect(self._sync_preview)
         self.file_list.files_changed.connect(self._on_files_changed)
         self.file_tile_widget.files_changed.connect(self._on_files_changed)
         self.folder_mode_switch.toggled.connect(self._toggle_folder_mode)
@@ -584,7 +584,6 @@ class MainWindow(QMainWindow):
         self.all_records = []
         self.file_list.set_files([], [])
         self.file_tile_widget.set_files_batched([], [])
-        self.preview_panel.show_selection([])
         self._apply_filter()
 
     def _populate_places_tree(self) -> None:
@@ -719,9 +718,7 @@ class MainWindow(QMainWindow):
 
         # --- ЭТАП 4: Экстренная выгрузка памяти ---
         if hasattr(self, "file_tile_widget"):
-            self.file_tile_widget.thumb_mgr.cancel_all()
-            self.file_tile_widget._sec_tagged.model._thumb_cache._cache.clear()
-            self.file_tile_widget._sec_untagged.model._thumb_cache._cache.clear()
+            self.file_tile_widget.thumb_mgr.clear()
 
         gc.collect()
         # -----------------------------------------
@@ -842,6 +839,8 @@ class MainWindow(QMainWindow):
         if self._closing:
             return
 
+        if force_rescan and not folder_mode:
+            self.file_tile_widget.thumb_mgr.clear()
         self._populate_places_tree()
         self._sync_places_selection()
         self.statusBar().showMessage(tr("Scanning: {folder}", folder=folder))
@@ -925,10 +924,13 @@ class MainWindow(QMainWindow):
         if folder_key != self.current_folder.resolve().as_posix():
             return
         more = tr("\n... and {count} more issue(s).", count=count - len(warnings)) if count > len(warnings) else ""
-        QMessageBox.warning(
-            self, tr("Incomplete folder scan"),
-            tr("Some folders could not be scanned. Results may be incomplete.\n\n") + "\n".join(translate_detail(warning) for warning in warnings) + more,
-        )
+        if self.folder_mode:
+            title = tr("Incomplete folder scan")
+            detail = tr("Some folders could not be scanned. Results may be incomplete.\n\n")
+        else:
+            title = tr("Incomplete file scan")
+            detail = tr("Some files or folders could not be scanned. Results may be incomplete.\n\n")
+        QMessageBox.warning(self, title, detail + "\n".join(translate_detail(w) for w in warnings) + more)
 
     def _apply_filter(self, *args) -> None:
         selected_tags = self.tag_panel.selected_tags()
@@ -954,16 +956,24 @@ class MainWindow(QMainWindow):
         source = "Displayed {displayed} of {total} folders in {folder}" if self.folder_mode else "Displayed {displayed} of {total} files in {folder}"
         self.statusBar().showMessage(tr(source, displayed=len(self._filtered_tagged) + len(self._filtered_untagged), total=len(self.all_records), folder=self.current_folder))
 
+    def _sync_preview(self, paths: list[Path] | None = None) -> None:
+        if paths is None:
+            paths = (self.file_tile_widget.selected_paths() if self._current_view_mode == "tiles"
+                     else self.file_list._selected_paths())
+        elif self.sender() is not self.view_stack.currentWidget():
+            return
+        self.preview_panel.show_selection(paths)
+
     def _refresh_active_file_view(self) -> None:
         if self._current_view_mode == "tiles":
             if self._tile_view_dirty:
                 self.file_tile_widget.set_files_batched(self._filtered_tagged, self._filtered_untagged)
                 self._tile_view_dirty = False
-            return
-
-        if self._list_view_dirty:
+        elif self._list_view_dirty:
             self.file_list.set_files(self._filtered_tagged, self._filtered_untagged)
             self._list_view_dirty = False
+        # Qt resets selection silently on model reset and when the active view changes.
+        self._sync_preview()
 
     def _toggle_recursive_scan_mode(self, enabled: bool) -> None:
         """Enable/disable safe recursive scan mode without changing default scanning."""

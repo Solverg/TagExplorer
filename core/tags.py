@@ -57,13 +57,31 @@ def parse_tags(filename: str) -> list[str]:
     return normalize_tag_values(TAG_PATTERN.findall(filename))
 
 
+def split_filename(path: Path, *, is_directory: bool = False) -> tuple[str, str]:
+    """Split a name without mistaking the dot inside a trailing tag for an extension."""
+    if is_directory:
+        return path.name, ""
+    suffix = path.suffix
+    if suffix and "]" in suffix:
+        dot = len(path.name) - len(suffix)
+        if any(match.start() < dot < match.end() for match in TAG_PATTERN.finditer(path.name)):
+            return path.name, ""
+    return path.stem, suffix
+
+
 def build_tagged_filename(path: Path, tags: Iterable[object], tags_at_start: bool, *, is_directory: bool = False) -> str:
     """Build a filename by replacing existing bracket tags with updated tags."""
     normalized_tags = sort_tags(tags)
     validate_tags(normalized_tags)
 
-    stem = TAG_PATTERN.sub("", path.name if is_directory else path.stem).strip() or "untitled"
-    suffix = "" if is_directory else path.suffix
+    # Strip tags before finding the extension, so a dot in a tag is never a separator.
+    untagged = TAG_PATTERN.sub("", path.name)
+    name = untagged.strip()
+    suffix = "" if is_directory else Path(name).suffix
+    if not is_directory and untagged == path.suffix:
+        # A tag-only stem like "[work].txt" still has an extension.
+        suffix = path.suffix
+    stem = name.removesuffix(suffix).strip() or "untitled"
     tag_text = "".join(f"[{tag}]" for tag in normalized_tags)
     if not tag_text:
         return f"{stem}{suffix}"

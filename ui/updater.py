@@ -88,19 +88,26 @@ class UpdateDownloader(QThread):
     """Background thread that downloads and stages an update."""
 
     progress = pyqtSignal(int)
-    finished = pyqtSignal(str)
-    error = pyqtSignal(str)
 
     def __init__(self, download_url: str) -> None:
         super().__init__()
         self.download_url = download_url
+        self.staged_path: Path | None = None
+        self.error_message = ""
+        self._percent = -1
+
+    def _report_progress(self, percent: int) -> None:
+        if self.isInterruptionRequested():
+            raise UpdateError("Download cancelled.")
+        if percent != self._percent:
+            self._percent = percent
+            self.progress.emit(percent)
 
     def run(self) -> None:
         try:
-            staged_path = download_update(self.download_url, self.progress.emit)
-            self.finished.emit(str(staged_path))
+            self.staged_path = download_update(self.download_url, self._report_progress)
         except Exception as exc:  # noqa: BLE001
-            self.error.emit(str(exc))
+            self.error_message = str(exc)
 
 
 class UpdateDialog(QDialog):
@@ -111,6 +118,7 @@ class UpdateDialog(QDialog):
         self.version = version
         self.download_url = download_url
         self.downloader: UpdateDownloader | None = None
+        self._cancelled = False
 
         self.setWindowTitle(tr("Update Available"))
         self.setFixedSize(420, 178)
@@ -146,15 +154,33 @@ class UpdateDialog(QDialog):
 
     def start_update(self) -> None:
         self.update_button.setEnabled(False)
-        self.cancel_button.setEnabled(False)
+        self.cancel_button.setText(tr("Cancel"))
         self.progress_bar.show()
         self.info_label.setText(tr("Downloading update..."))
 
         self.downloader = UpdateDownloader(self.download_url)
         self.downloader.progress.connect(self.progress_bar.setValue)
-        self.downloader.finished.connect(self.apply_update)
-        self.downloader.error.connect(self.show_error)
+        self.downloader.finished.connect(self._download_finished)
         self.downloader.start()
+
+    def reject(self) -> None:
+        # Esc, the window close button and Cancel must all veto a queued install.
+        self._cancelled = True
+        if self.downloader is not None and self.downloader.isRunning():
+            self.downloader.requestInterruption()
+            self.info_label.setText(tr("Cancelling download..."))
+            self.cancel_button.setEnabled(False)
+            return
+        super().reject()
+
+    def _download_finished(self) -> None:
+        if self._cancelled:
+            super().reject()
+        elif self.downloader is not None:
+            if self.downloader.staged_path is None:
+                self.show_error(self.downloader.error_message)
+            else:
+                self.apply_update(str(self.downloader.staged_path))
 
     def show_error(self, error_message: str) -> None:
         self.info_label.setText(tr("Update failed: {error}", error=error_message))
@@ -162,6 +188,8 @@ class UpdateDialog(QDialog):
         self.cancel_button.setText(tr("Close"))
 
     def apply_update(self, new_exe_path: str) -> None:
+        if self._cancelled:
+            return
         if not is_frozen():
             self.info_label.setText(
                 tr("Update downloaded to:<br>{path}<br><br>Development mode does not replace the running app.", path=Path(new_exe_path))

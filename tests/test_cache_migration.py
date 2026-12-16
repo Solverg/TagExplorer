@@ -51,6 +51,15 @@ class CacheMigrationTest(unittest.TestCase):
                 cache = FileCache()
                 try:
                     self.assertEqual(cache.get_thumbnail(file.as_posix()), b"new-image")
+                    cache.update_file(dict(cache.get_record(file), size=42))
+                    self.assertIsNone(cache.get_thumbnail(file.as_posix()))
+                finally:
+                    cache.close()
+                # Reopening must not restore the old inline thumbnail for a changed file.
+                cache = FileCache()
+                try:
+                    self.assertIsNone(cache.get_thumbnail(file.as_posix()))
+                    self.assertEqual(cache.get_record(file)["size"], 42)
                 finally:
                     cache.close()
 

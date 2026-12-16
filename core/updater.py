@@ -159,14 +159,19 @@ def download_update(
                         break
                     file_obj.write(chunk)
                     downloaded_size += len(chunk)
-                    if total_size > 0 and progress_callback is not None:
-                        progress_callback(int((downloaded_size / total_size) * 100))
+                    if progress_callback is not None:
+                        # The callback can also interrupt downloads with no Content-Length.
+                        progress_callback(min(98, downloaded_size * 100 // total_size) if total_size else 0)
 
         if total_size > 0 and downloaded_size < total_size:
             raise UpdateError("The update download was interrupted before completion.")
 
+        if progress_callback is not None:
+            progress_callback(99)
         validate_downloaded_exe(temp_download_path)
         run_downloaded_exe_healthcheck(temp_download_path)
+        if progress_callback is not None:
+            progress_callback(100)
 
         staged_path = target_dir / NEW_ASSET_NAME
         if staged_path.exists():
@@ -177,8 +182,6 @@ def download_update(
 
         os.replace(temp_download_path, staged_path)
         temp_download_path = None
-        if progress_callback is not None:
-            progress_callback(100)
         return staged_path
     except urllib.error.HTTPError as exc:
         raise UpdateError(f"GitHub returned HTTP {exc.code} while downloading the update.") from exc
