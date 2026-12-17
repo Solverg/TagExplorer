@@ -1,0 +1,14 @@
+.gk-card {
+  padding: var(--gk-space-4);
+  min-inline-size: 0;
+}
+
+.gk-card:where([data-gk-interactive]) {
+  transition: transform var(--gk-motion-fast) var(--gk-motion-ease);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .gk-card:where([data-gk-interactive]:hover) {
+    transform: translateY(calc(-0.5 * var(--gk-motion-distance)));
+  }
+}

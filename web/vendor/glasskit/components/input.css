@@ -1,0 +1,16 @@
+.gk-input {
+  box-sizing: border-box;
+  min-inline-size: 0;
+  min-block-size: 2.5rem;
+  padding: var(--gk-space-2) var(--gk-space-3);
+  border: 1px solid rgba(var(--gk-edge-rgb), 0.38);
+  border-radius: min(var(--gk-radius), 12px);
+  background-color: rgba(var(--gk-surface-rgb), 0.9);
+  color: var(--gk-text);
+  font: 400 0.875rem / 1.3 var(--gk-font);
+  transition: border-color var(--gk-motion-fast) var(--gk-motion-ease);
+}
+
+.gk-input::placeholder { color: var(--gk-muted); opacity: 1; }
+.gk-input:where([aria-invalid="true"], :user-invalid) { border-color: var(--gk-danger); }
+.gk-input:where(:disabled) { opacity: 0.56; }

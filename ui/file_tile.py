@@ -12,7 +12,7 @@ from PyQt6.QtCore import (
     QAbstractListModel, QFileInfo, QModelIndex, QObject, QPoint, QRect, QItemSelectionModel,
     QRunnable, QSize, Qt, QThreadPool, QTimer, pyqtSignal, QByteArray, QBuffer, QIODevice,
 )
-from PyQt6.QtGui import QAction, QFont, QImage, QPainter, QPixmap
+from PyQt6.QtGui import QAction, QColor, QFont, QImage, QPainter, QPainterPath, QPixmap
 from PyQt6.QtWidgets import (
     QFileIconProvider, QFrame, QInputDialog, QLabel, QListView, QMenu, QMessageBox,
     QScrollArea, QStyle, QStyledItemDelegate, QVBoxLayout, QHBoxLayout, QWidget, QDialog,
@@ -48,7 +48,7 @@ from ui.theme import DEFAULT_THEME, ThemeName, normalize_theme_name, theme_spec
 
 TILE_SIZE = 128
 TILE_W = 140
-TILE_H = 160
+TILE_H = 142
 TEXT_H = 32
 BATCH_SIZE = 50
 MAX_IN_FLIGHT = 4
@@ -102,6 +102,7 @@ class TileModel(QAbstractListModel):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._records: list[dict] = []
+        self.pending_tags: dict[Path, str] = {}
         self._path_to_row: dict[str, int] = {}
         self._thumb_cache = LRUCache(max_size=1000)
         self._dirty_rows: set[int] = set()
@@ -362,9 +363,12 @@ class TileDelegate(QStyledItemDelegate):
     def paint(self, painter: QPainter, option, index: QModelIndex) -> None:  # type: ignore[override]
         painter.save()
         rect = option.rect
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
         if option.state & QStyle.StateFlag.State_Selected:
-            painter.fillRect(rect, option.palette.highlight())
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(option.palette.highlight())
+            painter.drawRoundedRect(rect.adjusted(1, 1, -1, -1), 9, 9)
 
         record = index.data(Qt.ItemDataRole.UserRole)
         path = record["path"] if record else ""
@@ -382,7 +386,24 @@ class TileDelegate(QStyledItemDelegate):
 
         img_x = rect.left() + (TILE_W - pixmap.width()) // 2
         img_y = rect.top() + (image_zone_h - pixmap.height()) // 2
+        painter.save()
+        if thumb and not thumb.isNull():
+            clip = QPainterPath()
+            clip.addRoundedRect(img_x, img_y, pixmap.width(), pixmap.height(), 7, 7)
+            painter.setClipPath(clip, Qt.ClipOperation.IntersectClip)
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         painter.drawPixmap(img_x, img_y, pixmap)
+        painter.restore()
+
+        pending = index.model().pending_tags
+        if pending and (label := pending.get(Path(path))):
+            badge = QRect(rect.x() + 4, rect.y() + 4, TILE_W - 8, 22)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#b1f5d6"))
+            painter.drawRoundedRect(badge, 9, 9)
+            painter.setPen(QColor("#10251e"))
+            caption = painter.fontMetrics().elidedText("+ " + label, Qt.TextElideMode.ElideRight, badge.width() - 8)
+            painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, caption)
 
         text = index.data(Qt.ItemDataRole.DisplayRole) or ""
         text_rect = QRect(rect.left() + 4, rect.bottom() - TEXT_H, TILE_W - 8, TEXT_H)
@@ -576,6 +597,8 @@ class SectionWidget(QWidget):
 
     def toggle_collapse(self) -> None:
         self.is_collapsed = not self.is_collapsed
+        if self.is_collapsed:
+            self._list.clearSelection()
         self._toggle_btn.setText("▶" if self.is_collapsed else "▼")
         self._update_list_height()
 
@@ -590,29 +613,23 @@ class SectionWidget(QWidget):
     def _update_list_height(self) -> None:
         has_records = self._model.rowCount() > 0
 
-        if not has_records:
+        if self.is_collapsed:
             self._list.hide()
-            if self.is_collapsed:
-                self._empty_label.hide()
-                total_h = self._header.height() + self._line.height()
-            else:
-                self._empty_label.show()
-                self._empty_label.setFixedHeight(self._empty_label.sizeHint().height())
-                total_h = self._header.height() + self._line.height() + self._empty_label.height()
+            self._empty_label.hide()
+            total_h = self._header.height() + self._line.height()
+        elif not has_records:
+            self._list.hide()
+            self._empty_label.show()
+            self._empty_label.setFixedHeight(self._empty_label.sizeHint().height())
+            total_h = self._header.height() + self._line.height() + self._empty_label.height()
         else:
             self._list.show()
             self._empty_label.hide()
             self._empty_label.setFixedHeight(0)
 
-            if self.is_collapsed:
-                fw = self._list.frameWidth()
-                one_row_h = TILE_H + fw * 2
-                self._list.setFixedHeight(one_row_h)
-                total_h = self._header.height() + self._line.height() + one_row_h
-            else:
-                list_h = self._list.sizeHint().height()
-                self._list.setFixedHeight(list_h)
-                total_h = self._header.height() + self._line.height() + list_h
+            list_h = self._list.sizeHint().height()
+            self._list.setFixedHeight(list_h)
+            total_h = self._header.height() + self._line.height() + list_h
 
         self.setFixedHeight(total_h)
         self.updateGeometry()
@@ -796,6 +813,13 @@ class FileTileWidget(QWidget):
             return
         self._pending_scroll_restore = None
         self._pending_scroll_restore_attempts = 0
+
+    def file_views(self):
+        return (self._sec_tagged.list_view, self._sec_untagged.list_view)
+
+    def selected_records(self):
+        return {str(Path(record["path"])): record for view in self.file_views()
+                for index in view.selectedIndexes() if (record := index.data(Qt.ItemDataRole.UserRole))}
 
     def selected_paths(self) -> list[Path]:
         paths: list[Path] = []

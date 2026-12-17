@@ -22,7 +22,7 @@ from core.file_ops import FileIdentity, unique_path
 from core.media_safety import read_limited_image
 from core.scanner import FileScanner
 from core.tags import build_tagged_filename
-from core.updater import UpdateError, download_update
+from core.updater import Update, UpdateError, download_update
 from ui.file_list import FileListWidget, TagEditDialog
 from ui.file_tile import FileTileWidget, THUMB_ROLE, TileModel
 from ui.main_window import MainWindow, ScanWorker
@@ -243,11 +243,11 @@ class FunctionalRegressions(unittest.TestCase):
         def cancel(percent):
             raise UpdateError("cancelled")
 
-        with patch("core.updater.update_target_dir", return_value=self.root), \
+        with patch("core.updater.tempfile.tempdir", str(self.root)), \
              patch("core.updater.urllib.request.urlopen", return_value=Response(b"synthetic data")), \
              patch("core.updater.run_downloaded_exe_healthcheck") as healthcheck, \
              self.assertRaisesRegex(UpdateError, "cancelled"):
-            download_update("https://example.invalid", cancel)
+            download_update(Update("v1.4.2", 2**20, "a" * 64), cancel)
         healthcheck.assert_not_called()
         self.assertEqual(list(self.root.iterdir()), [])
 
@@ -264,7 +264,7 @@ class FunctionalRegressions(unittest.TestCase):
                 parent = QMainWindow()
                 self.addCleanup(parent.close)
                 parent.show()
-                dialog = UpdateDialog("v1.4.2", "https://example.invalid", parent)
+                dialog = UpdateDialog(Update("v1.4.2", 2**20, "a" * 64), parent)
                 dialog.show()
                 with patch("ui.updater.download_update", download), \
                      patch("ui.updater.is_frozen", return_value=True), \

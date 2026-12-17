@@ -51,8 +51,13 @@ finally {
     $env:PYINSTALLER_CONFIG_DIR = $previousConfigDir
     $env:TAGEXPLORER_BUILD_PATH = $previousBuildPath
 }
+$engine = Join-Path $appDist 'TagExplorerEngine.exe'
+if (-not (Test-Path -LiteralPath $engine)) { throw 'PyInstaller did not produce the file engine.' }
+& cargo build --locked --release --manifest-path src-tauri/Cargo.toml
+if ($LASTEXITCODE -ne 0) { throw 'Tauri build failed.' }
+$target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repo 'src-tauri\target' }
 $appExe = Join-Path $appDist 'TagExplorer.exe'
-if (-not (Test-Path -LiteralPath $appExe)) { throw 'PyInstaller did not produce TagExplorer.exe.' }
+Copy-Item -LiteralPath (Join-Path $target 'release\TagExplorer.exe') -Destination $appExe
 $builtVersion = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($appExe).ProductVersion
 if ($builtVersion -ne $version) { throw "Built executable version '$builtVersion' does not match APP_VERSION '$version'." }
 $appCheck = Start-Process -FilePath $appExe -ArgumentList '--healthcheck' -WindowStyle Hidden -PassThru
@@ -61,6 +66,8 @@ if (-not $appCheck.WaitForExit(60000)) {
     throw 'Built application healthcheck timed out.'
 }
 if ($appCheck.ExitCode -ne 0) { throw "Built application healthcheck failed (exit $($appCheck.ExitCode)); see the startup log." }
+& $Python (Join-Path $repo 'tools\smoke-desktop.py') $appExe
+if ($LASTEXITCODE -ne 0) { throw 'The embedded WebView2 UI failed its smoke test.' }
 
 & $InnoCompiler "/DAppVersion=$version" "/DAppExe=$appExe" "/DOutputDir=$output" (Join-Path $repo 'installer\TagExplorer.iss')
 if ($LASTEXITCODE -ne 0) { throw 'Inno Setup compilation failed.' }

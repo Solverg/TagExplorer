@@ -49,8 +49,10 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription:
 
 [Files]
 Source: "{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#ExtractFileDir(AppExe)}\TagExplorerEngine.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\web\vendor\glasskit\LICENSE"; DestDir: "{app}"; DestName: "GlassKit-LICENSE.txt"; Flags: ignoreversion
 
 #ifndef TestMode
 [Icons]

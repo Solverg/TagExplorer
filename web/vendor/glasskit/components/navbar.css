@@ -1,0 +1,29 @@
+.gk-navbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--gk-space-1);
+  padding: var(--gk-space-1);
+}
+
+.gk-navbar-item {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--gk-space-2);
+  min-block-size: 2.125rem;
+  padding: var(--gk-space-1) var(--gk-space-3);
+  border: 1px solid transparent;
+  border-radius: min(var(--gk-radius), 10px);
+  background: transparent;
+  color: var(--gk-muted);
+  font: inherit;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.gk-navbar-item:where(:hover, [aria-current]:not([aria-current="false"]), [aria-pressed="true"]) {
+  border-color: rgba(var(--gk-edge-rgb), 0.18);
+  background-color: rgba(var(--gk-edge-rgb), 0.12);
+  color: var(--gk-text);
+}

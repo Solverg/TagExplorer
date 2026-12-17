@@ -1,0 +1,103 @@
+<!doctype html>
+<html class="gk" data-gk-theme="dark" lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TagExplorer</title>
+  <link rel="icon" href="app.ico">
+  <link rel="stylesheet" href="vendor/glasskit/styles.css">
+  <link rel="stylesheet" href="app.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <header class="gk-glass" data-gk-material="satin">
+    <div class="brand"><img src="app.ico" alt="">TagExplorer</div>
+    <div class="group">
+      <button id="back" data-icon="left" title="Back" data-ru="Назад" disabled></button>
+      <button id="forward" data-icon="right" title="Forward" data-ru="Вперёд" disabled></button>
+      <button id="up" data-icon="up" title="Parent folder" data-ru="На уровень вверх"></button>
+      <button id="refresh" data-icon="refresh" title="Rescan (F5)" data-ru="Обновить (F5)"></button>
+    </div>
+    <nav id="crumbs"></nav>
+    <label class="search"><span data-icon="search"></span><input type="search" id="search" placeholder="Search files" data-ru="Поиск файлов"></label>
+    <button id="theme" title="Switch theme" data-ru="Сменить тему"></button>
+    <button id="update" class="gk-button" data-icon="Download" title="Update available" data-ru="Доступно обновление" hidden><span></span></button>
+    <button id="settings" data-icon="settings" title="Settings" data-ru="Настройки"></button>
+    <button id="togglePreview" data-icon="panel" title="Preview pane" data-ru="Панель просмотра"></button>
+  </header>
+  <div class="workspace">
+    <aside class="gk-glass gk-sidebar" id="sidebar" data-gk-tone="iris">
+      <button class="gk-button" data-gk-variant="primary" id="open" data-icon="open"><span data-ru="Открыть папку">Open folder</span></button>
+      <div id="locations"></div>
+      <div id="folders"></div>
+    </aside>
+    <main class="gk-glass gk-panel" data-gk-tone="ocean">
+      <section class="toolbar">
+        <div class="switch" id="mode">
+          <button data-icon="file" aria-pressed="true"><span data-ru="Файлы">Files</span></button>
+          <button data-icon="folder" aria-pressed="false"><span data-ru="Папки">Folders</span></button>
+        </div>
+        <button id="sorter" class="gk-button" data-icon="sorter" title="Ctrl+T"><span data-ru="Сортировщик">Sorter</span></button>
+        <div class="spacer"></div>
+        <button id="recursive" data-icon="branch" aria-pressed="false" title="Include subfolders" data-ru="Включая вложенные папки"><span data-ru="Подпапки">Subfolders</span></button>
+        <button id="types" data-icon="filter" title="File types" data-ru="Типы файлов"></button>
+        <div id="view" class="switch">
+          <button data-icon="list" title="List" data-ru="Список" aria-pressed="true"></button>
+          <button data-icon="grid" title="Tiles" data-ru="Плитка" aria-pressed="false"></button>
+        </div>
+      </section>
+      <section id="filter">
+        <div class="line">
+          <strong data-icon="tag"><span data-ru="Теги">Tags</span></strong>
+          <div class="switch small" id="logic">
+            <button aria-pressed="true" data-ru="ИЛИ">OR</button>
+            <button aria-pressed="false" data-ru="И">AND</button>
+          </div>
+          <button id="clear" class="link" data-ru="Сбросить">Clear all</button>
+          <div class="spacer"></div>
+          <button id="allTags" class="link" data-icon="search"><span data-ru="Все теги">All tags</span></button>
+        </div>
+        <div id="tags" class="chips"></div>
+      </section>
+      <section id="draft" class="line" hidden>
+        <span id="hint"></span><div class="spacer"></div>
+        <button id="showFilters" data-icon="filter" title="Filters" data-ru="Фильтры"></button>
+        <button id="pick" data-icon="tag"><span data-ru="Теги (T)">Tags (T)</span></button>
+        <button id="undo" data-icon="undo" title="Undo (Ctrl+Z)" data-ru="Отменить (Ctrl+Z)"></button>
+        <button id="apply" class="gk-button" data-gk-variant="primary"></button>
+      </section>
+      <div id="columns" class="columns">
+        <button data-sort="name" data-ru="Имя">Name</button>
+        <span data-ru="Теги">Tags</span>
+        <button data-sort="size" data-ru="Размер">Size</button>
+        <button data-sort="modified" data-ru="Изменено">Modified</button>
+      </div>
+      <section id="viewport" tabindex="0" role="listbox" aria-multiselectable="true">
+        <div id="items"></div>
+      </section>
+      <div id="empty" hidden></div>
+      <footer>
+        <span id="status" role="status"></span>
+        <div class="spacer"></div>
+        <button id="warning" data-icon="warning" hidden></button>
+        <button id="edit" data-icon="tag"><span data-ru="Изменить теги">Edit tags</span></button>
+        <button id="more" data-icon="more" title="Actions" data-ru="Действия"></button>
+      </footer>
+    </main>
+    <aside id="preview" class="gk-glass gk-panel" data-gk-material="satin">
+      <div class="line"><strong data-icon="eye"><span data-ru="Просмотр">Preview</span></strong><div class="spacer"></div>
+        <button id="closePreview" data-icon="close" title="Close" data-ru="Закрыть"></button>
+      </div>
+      <div id="details"></div>
+    </aside>
+  </div>
+  <dialog class="gk-glass gk-modal" data-gk-material="dense" aria-labelledby="dialogTitle" id="dialog">
+    <div class="line"><h2 id="dialogTitle"></h2><div class="spacer"></div><button id="close" data-icon="close" title="Close" data-ru="Закрыть"></button></div>
+    <div id="body"></div>
+    <div class="actions" id="actions"></div>
+  </dialog>
+  <div class="gk-glass" data-gk-material="dense" id="menu" hidden></div>
+  <div id="ring" hidden></div>
+  <div class="gk-glass" data-gk-material="dense" id="notice" role="alert" hidden></div>
+</body>
+</html>

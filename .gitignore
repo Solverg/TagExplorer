@@ -47,3 +47,9 @@ htmlcov/
 Thumbs.db
 .idea/
 .vscode/
+
+# Tauri build products and local UI captures
+/src-tauri/target/
+/src-tauri/gen/
+/output/playwright/
+/.playwright-cli/

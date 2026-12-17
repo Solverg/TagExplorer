@@ -1,0 +1,103 @@
+:where(.gk) {
+  --gk-font: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --gk-radius: 20px;
+  --gk-space-1: 0.25rem;
+  --gk-space-2: 0.5rem;
+  --gk-space-3: 0.75rem;
+  --gk-space-4: 1rem;
+  --gk-space-5: 1.5rem;
+  --gk-opacity: 0.68;
+  --gk-blur: 24px;
+  --gk-saturation: 1.35;
+  --gk-border-strength: 1;
+  --gk-shadow-strength: 1;
+}
+
+:where(.gk, [data-gk-theme]) {
+  --gk-canvas: #0e1423;
+  --gk-text: #f4f6ff;
+  --gk-muted: #d8e2f7;
+  --gk-accent: #bbb1ff;
+  --gk-on-accent: #161131;
+  --gk-focus: #c7bbff;
+  --gk-danger: #ffb4c0;
+  --gk-surface-rgb: 25, 33, 53;
+  --gk-edge-rgb: 202, 217, 255;
+  --gk-light-rgb: 220, 230, 255;
+  --gk-ink-rgb: 3, 8, 20;
+  --gk-tone-alpha: 0.10;
+  --gk-theme-opacity-floor: 0.63;
+  --gk-backdrop-brightness: 0.55;
+  color-scheme: dark;
+  color: var(--gk-text);
+  font-family: var(--gk-font, system-ui);
+}
+
+:where([data-gk-theme="light"]) {
+  --gk-canvas: #e7eaf4;
+  --gk-text: #141b31;
+  --gk-muted: #283755;
+  --gk-accent: #5140a7;
+  --gk-on-accent: #ffffff;
+  --gk-focus: #543bc0;
+  --gk-danger: #952749;
+  --gk-surface-rgb: 236, 241, 251;
+  --gk-edge-rgb: 50, 64, 104;
+  --gk-light-rgb: 255, 255, 255;
+  --gk-ink-rgb: 27, 37, 70;
+  --gk-tone-alpha: 0.11;
+  --gk-theme-opacity-floor: 0.70;
+  --gk-backdrop-brightness: 1;
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: light) {
+  :where(.gk:not([data-gk-theme]), [data-gk-theme="system"]) {
+    --gk-canvas: #e7eaf4;
+    --gk-text: #141b31;
+    --gk-muted: #283755;
+    --gk-accent: #5140a7;
+    --gk-on-accent: #ffffff;
+    --gk-focus: #543bc0;
+    --gk-danger: #952749;
+    --gk-surface-rgb: 236, 241, 251;
+    --gk-edge-rgb: 50, 64, 104;
+    --gk-light-rgb: 255, 255, 255;
+    --gk-ink-rgb: 27, 37, 70;
+    --gk-tone-alpha: 0.11;
+    --gk-theme-opacity-floor: 0.70;
+    --gk-backdrop-brightness: 1;
+    color-scheme: light;
+  }
+}
+
+:where(.gk, [data-gk-quality]) {
+  --gk-static-backdrop: initial;
+  --gk-quality-opacity-floor: 0;
+  --gk-quality-blur: 12px;
+  --gk-quality-saturation: 1.25;
+  --gk-quality-shadow: 0.7;
+  --gk-quality-shadow-blur: 24px;
+  --gk-quality-highlight: 0.08;
+}
+
+:where([data-gk-quality="high"]) {
+  --gk-quality-blur: 32px;
+  --gk-quality-saturation: 2;
+  --gk-quality-shadow: 1;
+  --gk-quality-shadow-blur: 36px;
+  --gk-quality-highlight: 0.10;
+}
+
+:where([data-gk-quality="low"]) {
+  --gk-static-backdrop: none;
+  --gk-quality-opacity-floor: 0.86;
+  --gk-quality-shadow: 0.34;
+  --gk-quality-shadow-blur: 12px;
+  --gk-quality-highlight: 0.05;
+}
+
+:where(.gk :focus-visible) {
+  outline: 2px solid var(--gk-focus);
+  outline-offset: 3px;
+}

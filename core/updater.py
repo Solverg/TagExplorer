@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import http.client
 import json
 import logging
 import os
@@ -13,6 +15,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -24,11 +27,23 @@ NEW_ASSET_NAME = "TagExplorer_new.exe"
 MIN_EXE_SIZE_BYTES = 1024 * 1024
 USER_AGENT = f"{ASSET_NAME}/updater"
 
-_VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
+_VERSION_RE = re.compile(r"v?([0-9]{1,10})\.([0-9]{1,10})\.([0-9]{1,10})")
 
 
 class UpdateError(RuntimeError):
     """Raised when an update check or update install step fails."""
+
+
+@dataclass(frozen=True)
+class Update:
+    tag: str
+    size: int
+    sha256: str
+    notes: str = ""
+
+    @property
+    def url(self) -> str:
+        return f"https://github.com/{GITHUB_REPO}/releases/download/{self.tag}/{ASSET_NAME}"
 
 
 def is_frozen() -> bool:
@@ -38,11 +53,20 @@ def is_frozen() -> bool:
 
 def parse_version(version: str) -> tuple[int, int, int] | None:
     """Parse a release tag like v1.2.3 or 1.2.3 for version comparison."""
-    match = _VERSION_RE.match(version.strip())
+    match = _VERSION_RE.fullmatch(version.strip()) if isinstance(version, str) else None
     if not match:
         return None
     major, minor, patch = match.groups()
     return int(major), int(minor), int(patch)
+
+
+def _release_asset(data: dict[str, Any], name: str) -> dict[str, Any] | None:
+    assets = data.get("assets")
+    if isinstance(assets, list):
+        for asset in assets:
+            if isinstance(asset, dict) and asset.get("name") == name:
+                return asset
+    return None
 
 
 def find_release_asset_url(
@@ -50,12 +74,37 @@ def find_release_asset_url(
     asset_name: str = ASSET_NAME,
 ) -> str | None:
     """Return the browser download URL for the named release asset."""
-    for asset in release_data.get("assets", []):
-        if asset.get("name") == asset_name:
-            url = asset.get("browser_download_url")
-            if isinstance(url, str) and url:
-                return url
-    return None
+    url = (_release_asset(release_data, asset_name) or {}).get("browser_download_url")
+    return url if isinstance(url, str) and url else None
+
+
+def select_update(data: dict[str, Any], current_version: str) -> Update | None:
+    """Accept only a newer stable release with a verifiable compatibility bridge."""
+    if data.get("draft") or data.get("prerelease"):
+        return None
+    current = parse_version(current_version)
+    if current is None:
+        raise UpdateError("Invalid application version.")
+    tag = data.get("tag_name")
+    latest = parse_version(tag)
+    if latest is None:
+        raise UpdateError("GitHub returned an invalid release tag.")
+    if latest <= current:
+        return None
+
+    asset = _release_asset(data, ASSET_NAME)
+    if not asset or asset.get("state") != "uploaded":
+        raise UpdateError("The release is missing the TagExplorer update file.")
+    size, digest = asset.get("size"), asset.get("digest")
+    if not isinstance(size, int) or size < MIN_EXE_SIZE_BYTES:
+        raise UpdateError("Invalid update file size.")
+    if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest):
+        raise UpdateError("The release has no valid SHA-256 checksum.")
+    notes = data.get("body")
+    update = Update(tag.strip(), size, digest[7:].lower(), notes.strip() if isinstance(notes, str) else "")
+    if asset.get("browser_download_url") != update.url:
+        raise UpdateError("Unexpected update download address.")
+    return update
 
 
 def fetch_latest_release() -> dict[str, Any]:
@@ -65,15 +114,17 @@ def fetch_latest_release() -> dict[str, Any]:
 
     try:
         with urllib.request.urlopen(request, timeout=10) as response:
-            payload = response.read().decode("utf-8")
+            payload = response.read()
     except urllib.error.HTTPError as exc:
         raise UpdateError(f"GitHub returned HTTP {exc.code}.") from exc
     except urllib.error.URLError as exc:
         raise UpdateError(f"Could not reach GitHub: {exc.reason}") from exc
+    except (OSError, http.client.HTTPException) as exc:
+        raise UpdateError(f"Could not reach GitHub: {exc}") from exc
 
     try:
-        data = json.loads(payload)
-    except json.JSONDecodeError as exc:
+        data = json.loads(payload.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError) as exc:
         raise UpdateError("GitHub returned an invalid release response.") from exc
 
     if not isinstance(data, dict):
@@ -125,25 +176,46 @@ def run_downloaded_exe_healthcheck(file_path: str | Path) -> None:
 
 def update_target_dir() -> Path:
     """Return the directory where downloaded update files should be staged."""
-    if is_frozen():
-        # Installed applications cannot write beside their executable in Program Files.
-        return Path(tempfile.mkdtemp(prefix="TagExplorer-update-"))
-    return Path.cwd().resolve()
+    return Path(tempfile.mkdtemp(prefix="TagExplorer-update-"))
+
+
+def discard_update(path: Path) -> None:
+    """Remove only our staged file and its directory if empty."""
+    if path.name != NEW_ASSET_NAME or not path.parent.name.startswith("TagExplorer-update-"):
+        return
+    try:
+        path.unlink(missing_ok=True)
+        path.parent.rmdir()
+    except OSError:
+        logger.debug("Could not remove staged update", exc_info=True)
+
+
+def verify_staged_update(path: Path, update: Update) -> None:
+    """Recheck the staged file after waiting for the user's install confirmation."""
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    if digest.hexdigest() != update.sha256:
+        raise UpdateError("Update checksum mismatch. Download the update again.")
 
 
 def download_update(
-    download_url: str,
+    update: Update,
     progress_callback: Callable[[int], None] | None = None,
 ) -> Path:
     """Download, validate, healthcheck, and stage a new TagExplorer executable."""
+    request = urllib.request.Request(update.url, headers={"User-Agent": USER_AGENT})
     target_dir = update_target_dir()
     temp_download_path: Path | None = None
-    request = urllib.request.Request(download_url, headers={"User-Agent": USER_AGENT})
 
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
-            total_size = int(response.headers.get("content-length", 0) or 0)
+            length = response.headers.get("content-length")
+            if length is not None and length.strip() != str(update.size):
+                raise UpdateError("Update size does not match the release.")
             downloaded_size = 0
+            digest = hashlib.sha256()
 
             fd, temp_name = tempfile.mkstemp(
                 prefix="TagExplorer-",
@@ -157,29 +229,26 @@ def download_update(
                     chunk = response.read(65536)
                     if not chunk:
                         break
-                    file_obj.write(chunk)
                     downloaded_size += len(chunk)
+                    if downloaded_size > update.size:
+                        raise UpdateError("Update size does not match the release.")
+                    digest.update(chunk)
+                    file_obj.write(chunk)
                     if progress_callback is not None:
-                        # The callback can also interrupt downloads with no Content-Length.
-                        progress_callback(min(98, downloaded_size * 100 // total_size) if total_size else 0)
+                        progress_callback(min(98, downloaded_size * 100 // update.size))
 
-        if total_size > 0 and downloaded_size < total_size:
-            raise UpdateError("The update download was interrupted before completion.")
-
+        if downloaded_size != update.size:
+            raise UpdateError("Update size does not match the release.")
         if progress_callback is not None:
             progress_callback(99)
+        if digest.hexdigest() != update.sha256:
+            raise UpdateError("Update checksum mismatch. Download the update again.")
         validate_downloaded_exe(temp_download_path)
         run_downloaded_exe_healthcheck(temp_download_path)
         if progress_callback is not None:
             progress_callback(100)
 
         staged_path = target_dir / NEW_ASSET_NAME
-        if staged_path.exists():
-            try:
-                staged_path.unlink()
-            except OSError as exc:
-                raise UpdateError(f"Could not remove the previous staged update: {exc}") from exc
-
         os.replace(temp_download_path, staged_path)
         temp_download_path = None
         return staged_path
@@ -187,17 +256,18 @@ def download_update(
         raise UpdateError(f"GitHub returned HTTP {exc.code} while downloading the update.") from exc
     except urllib.error.URLError as exc:
         raise UpdateError(f"Could not download the update: {exc.reason}") from exc
+    except (http.client.HTTPException, OSError, subprocess.TimeoutExpired) as exc:
+        raise UpdateError(f"Could not prepare the update: {exc}") from exc
     finally:
         if temp_download_path is not None and temp_download_path.exists():
             try:
                 temp_download_path.unlink()
             except OSError:
                 logger.debug("Could not remove temporary update file", exc_info=True)
-        if is_frozen():
-            try:
-                target_dir.rmdir()  # Only succeeds when staging left the directory empty.
-            except OSError:
-                pass
+        try:
+            target_dir.rmdir()  # Only succeeds when staging left the directory empty.
+        except OSError:
+            pass
 
 
 def apply_update_and_relaunch(argv: Sequence[str] | None = None) -> int:

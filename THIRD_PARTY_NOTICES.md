@@ -1,12 +1,16 @@
 # Third-Party Notices
 
-TagExplorer 1.2.0 is distributed as free and open-source software under the
+TagExplorer is distributed as free and open-source software under the
 GPL-3.0-or-later license. The Windows binary bundles third-party components
 whose licenses must be respected by redistributors.
 
 | Component | Use | License / Notice |
 | --- | --- | --- |
 | Python | Runtime used by PyInstaller builds | Python Software Foundation License |
+| Tauri and Wry | Rust desktop shell and WebView2 hosting | MIT or Apache-2.0 |
+| rfd | Native folder picker and confirmation dialogs | MIT |
+| serde / serde_json | IPC serialization | MIT or Apache-2.0 |
+| GlassKit 0.1.0 (6afddbb) | Local styles, appearance and dialog modules, mountain lake backdrop from the playground | MIT, see GlassKit-LICENSE.txt |
 | PyQt6 | GUI framework | GPL v3 or commercial PyQt license |
 | PyQt6-Qt6 | Qt runtime subset installed by PyQt6 | LGPL v3 |
 | PyQt6-sip | PyQt6 support module | BSD-2-Clause / SIP license metadata |

@@ -1,0 +1,29 @@
+:where(.gk, [data-gk-quality]) {
+  --gk-motion-fast: 140ms;
+  --gk-motion-enter: 220ms;
+  --gk-motion-ease: cubic-bezier(0.2, 0.75, 0.28, 1);
+  --gk-motion-distance: 6px;
+}
+
+:where([data-gk-quality="low"]) {
+  --gk-motion-fast: 90ms;
+  --gk-motion-enter: 140ms;
+  --gk-motion-distance: 0px;
+}
+
+.gk-enter {
+  animation: gk-enter var(--gk-motion-enter) var(--gk-motion-ease) both;
+}
+
+@keyframes gk-enter {
+  from { opacity: 0; transform: translateY(var(--gk-motion-distance)); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :where(.gk, [data-gk-quality]) {
+    --gk-motion-fast: 0ms;
+    --gk-motion-enter: 0ms;
+    --gk-motion-distance: 0px;
+  }
+}

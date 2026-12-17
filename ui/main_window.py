@@ -35,11 +35,14 @@ from PyQt6.QtWidgets import (
 from core.cache import FileCache
 from core.filter_engine import filter_files
 from core.scanner import FileScanner
+from core.scan_session import scan_folder
 from core.tags import normalize_tags, sort_tags
+from core.updater import Update
 from ui.i18n import bind_static_text, load_language, retranslate_static_text, set_language, tr, translate_detail
 from ui.file_list import FileListWidget
 from ui.file_tile import FileTileWidget
 from ui.preview_panel import PreviewPanel
+from ui.sorter import Sorter
 from ui.tag_panel import TagPanel
 from ui.theme import (
     ThemeName,
@@ -62,7 +65,6 @@ class ScanWorker(QThread):
     failed = pyqtSignal(int, str, str)
     cache_migration_warnings = pyqtSignal(list)
     folder_scan_warnings = pyqtSignal(int, str, list, int)
-    SCAN_DB_BATCH_SIZE = 1000
 
     def __init__(
         self,
@@ -85,7 +87,6 @@ class ScanWorker(QThread):
 
     def run(self) -> None:
         folder_key = self.folder.resolve().as_posix()
-        cache: FileCache | None = None
         warnings: list[str] = []
         warning_count = 0
 
@@ -95,80 +96,19 @@ class ScanWorker(QThread):
             if len(warnings) < 8:
                 warnings.append(message)
 
-        def finish(records: list[dict[str, Any]]) -> None:
+        try:
+            records = scan_folder(
+                self.scanner, self.folder, recursive=self.recursive_scan, folders=self.folder_mode,
+                refresh=self.force_rescan, cancelled=self._should_cancel, on_error=record_warning,
+                on_migration=self.cache_migration_warnings.emit,
+            )
             if not self._should_cancel():
                 self.finished_scan.emit(self.scan_id, folder_key, records)
                 if warning_count:
                     self.folder_scan_warnings.emit(self.scan_id, folder_key, warnings, warning_count)
-
-        try:
-            if self.folder_mode:
-                records = []
-                for batch in self.scanner.iter_scan_folders(
-                    self.folder, self.recursive_scan, self._should_cancel, on_error=record_warning
-                ):
-                    records.extend(batch)
-                finish(records)
-                return
-            cache = FileCache()
-            migration_warnings = cache.migrate_legacy_scan_caches(self.scanner.cache_dir, self._should_cancel)
-            if migration_warnings and not self._should_cancel():
-                self.cache_migration_warnings.emit(migration_warnings)
-            if self._should_cancel():
-                return
-
-            current_paths: set[str] = set()
-            batches = (
-                self.scanner.iter_deep_scan_directory(
-                    self.folder,
-                    force_rescan=self.force_rescan,
-                    should_cancel=self._should_cancel,
-                    batch_size=self.SCAN_DB_BATCH_SIZE,
-                    on_error=record_warning,
-                )
-                if self.recursive_scan
-                else self.scanner.iter_scan_directory(
-                    self.folder,
-                    should_cancel=self._should_cancel,
-                    batch_size=self.SCAN_DB_BATCH_SIZE,
-                    on_error=record_warning,
-                )
-            )
-
-            for batch in batches:
-                if self._should_cancel():
-                    return
-                to_update: list[dict[str, Any]] = []
-                for record in batch:
-                    if self._should_cancel():
-                        return
-                    normalized_path = Path(record["path"]).resolve().as_posix()
-                    record["path"] = normalized_path
-                    current_paths.add(normalized_path)
-                    to_update.append(record)
-                cache.update_files_batch(to_update, refresh_thumbnails=self.force_rescan)
-
-            if self._should_cancel():
-                return
-
-            # A failed inspection is not evidence of deletion. Keep those cache rows,
-            # but only display paths that were actually seen in this scan.
-            if not warning_count:
-                delete_missing = cache.delete_missing_tree if self.recursive_scan else cache.delete_missing
-                delete_missing(self.folder, current_paths)
-            records = []
-            if current_paths:
-                get_records = cache.get_files_under if self.recursive_scan else cache.get_all_files
-                records = get_records(self.folder)
-                if warning_count:
-                    records = [record for record in records if record["path"] in current_paths]
-            finish(records)
         except Exception as exc:  # noqa: BLE001
             if not self._should_cancel():
                 self.failed.emit(self.scan_id, folder_key, str(exc))
-        finally:
-            if cache is not None:
-                cache.close()
 
 
 class VisibleSplitterHandle(QSplitterHandle):
@@ -276,6 +216,7 @@ class MainWindow(QMainWindow):
 
         self._build_menu()
         self._build_ui()
+        self.sorter = Sorter(self)
         bind_static_text(self)
         self._connect_signals()
 
@@ -303,6 +244,7 @@ class MainWindow(QMainWindow):
         open_action.triggered.connect(self.open_folder_dialog)
 
         view_menu = menu_bar.addMenu("View")
+        self.view_menu = view_menu
         refresh_action = view_menu.addAction("Refresh")
         refresh_action.setShortcut("F5")
         refresh_action.triggered.connect(lambda: self.refresh_folder(force_rescan=True))
@@ -368,7 +310,7 @@ class MainWindow(QMainWindow):
         left_layout = QVBoxLayout(left_panel)
         left_layout.setContentsMargins(10, 10, 10, 10)
         left_layout.setSpacing(8)
-        buttons_layout = QHBoxLayout()
+        buttons_layout = QVBoxLayout()
 
         self.open_folder_button = QPushButton("Open Folder")
         self._style_left_action_button(self.open_folder_button)
@@ -444,6 +386,18 @@ class MainWindow(QMainWindow):
         target_row.addWidget(self.folder_mode_switch)
         target_row.addWidget(QLabel("Folder tags"))
         target_row.addStretch(1)
+        self.filters_button = QPushButton("Filters")
+        self.filters_button.setCheckable(True)
+        self.filters_button.hide()
+        target_row.addWidget(self.filters_button)
+        self.list_view_button = QPushButton("List")
+        self.tile_view_button = QPushButton("Tiles")
+        for view_button, action in ((self.list_view_button, self.list_view_action),
+                                    (self.tile_view_button, self.tile_view_action)):
+            view_button.setCheckable(True)
+            view_button.setChecked(action.isChecked())
+            view_button.clicked.connect(action.trigger)
+            target_row.addWidget(view_button)
         center_layout.addLayout(target_row)
         self.tag_panel = TagPanel()
         self.type_filter = CollapsibleTypeFilter()
@@ -464,7 +418,7 @@ class MainWindow(QMainWindow):
         splitter.addWidget(left_panel)
         splitter.addWidget(center_panel)
         splitter.addWidget(self.preview_panel)
-        splitter.setSizes([260, 720, 320])
+        splitter.setSizes([245, 770, 285])
         splitter.setCollapsible(2, True)
 
         self._apply_theme(self._theme_name, persist=False, announce=False)
@@ -486,13 +440,15 @@ class MainWindow(QMainWindow):
         self.type_filter.retranslate()
         self.tag_panel.mode_toggle.update()
         for button in self.tag_panel._tag_buttons.values():
-            button.setToolTip(tr("Click to include tag · click 🚫 to exclude from results"))
+            button.update_tooltip()
         self.tag_panel._update_active_filters()
         self.file_list.model.retranslate()
         self.file_tile_widget.set_folder_mode(self.folder_mode)
         self._populate_places_tree()
         self._sync_places_selection()
         self._sync_preview()
+        self.sorter.cancel()
+        self.sorter.refresh()
         self._update_display_status()
 
     def _apply_theme(
@@ -564,6 +520,7 @@ class MainWindow(QMainWindow):
     def _toggle_tags_position(self, checked: bool) -> None:
         self.file_list.tags_at_start = checked
         self.file_tile_widget.tags_at_start = checked
+        self.sorter.preview()
 
     def _open_result_folder(self, path: str) -> None:
         self._set_current_folder(Path(path), update_navigation_root=False)
@@ -573,6 +530,7 @@ class MainWindow(QMainWindow):
         self.file_list.set_folder_mode(enabled)
         self.file_tile_widget.set_folder_mode(enabled)
         self.type_filter.setVisible(not enabled)
+        self.sorter.folder_mode_changed()
         self._clear_current_results()
         self.refresh_folder(force_rescan=False)
 
@@ -712,6 +670,8 @@ class MainWindow(QMainWindow):
         resolved_folder = folder.resolve()
         changed_folder = self._normalized_path(resolved_folder) != self._normalized_path(self.current_folder)
         self.current_folder = resolved_folder
+        self.sorter.cancel()
+        self.sorter.refresh()
         self._pending_view_scroll_restore = None
         if changed_folder:
             self._clear_current_results()
@@ -812,6 +772,7 @@ class MainWindow(QMainWindow):
         if self._closing:
             return
 
+        self.sorter.cancel()
         self._scan_generation += 1
         scan_id = self._scan_generation
         folder = self.current_folder
@@ -963,6 +924,7 @@ class MainWindow(QMainWindow):
         elif self.sender() is not self.view_stack.currentWidget():
             return
         self.preview_panel.show_selection(paths)
+        self.sorter.preview()
 
     def _refresh_active_file_view(self) -> None:
         if self._current_view_mode == "tiles":
@@ -994,6 +956,7 @@ class MainWindow(QMainWindow):
         self.rescan_button.setToolTip(tr("Rescan direct items in the current folder"))
 
     def _set_view_mode(self, mode: str) -> None:
+        self.sorter.cancel()
         if mode == "tiles":
             self._current_view_mode = "tiles"
             self.view_stack.setCurrentWidget(self.file_tile_widget)
@@ -1013,6 +976,8 @@ class MainWindow(QMainWindow):
         self.tile_view_action.blockSignals(True)
         self.list_view_action.setChecked(list_checked)
         self.tile_view_action.setChecked(tiles_checked)
+        self.list_view_button.setChecked(list_checked)
+        self.tile_view_button.setChecked(tiles_checked)
         self.list_view_action.blockSignals(False)
         self.tile_view_action.blockSignals(False)
 
@@ -1068,9 +1033,9 @@ class MainWindow(QMainWindow):
         self.update_checker.finished.connect(self._clear_update_checker)
         self.update_checker.start()
 
-    def show_update_dialog(self, version: str, download_url: str) -> None:
-        self.statusBar().showMessage(tr("Update available: {version}", version=version), 5000)
-        self.update_dialog = UpdateDialog(version, download_url, self)
+    def show_update_dialog(self, release: Update) -> None:
+        self.statusBar().showMessage(tr("Update available: {version}", version=release.tag), 5000)
+        self.update_dialog = UpdateDialog(release, self)
         self.update_dialog.exec()
 
     def _on_no_update_available(self, latest_tag: str) -> None:
@@ -1081,7 +1046,7 @@ class MainWindow(QMainWindow):
 
     def _on_update_check_failed(self, message: str) -> None:
         if self._manual_update_check:
-            QMessageBox.warning(self, tr("Update Check Failed"), message)
+            QMessageBox.warning(self, tr("Update Check Failed"), translate_detail(message))
             self.statusBar().showMessage(tr("Update check failed"), 3000)
 
     def _clear_update_checker(self) -> None:
@@ -1090,6 +1055,9 @@ class MainWindow(QMainWindow):
             self.update_checker = None
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
+        if not self.sorter.can_close():
+            event.ignore()
+            return
         self._closing = True
         self._pending_scan = None
         self._filter_timer.stop()

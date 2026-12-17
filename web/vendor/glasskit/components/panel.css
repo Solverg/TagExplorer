@@ -1,0 +1,4 @@
+.gk-panel {
+  padding: var(--gk-space-5);
+  min-inline-size: 0;
+}

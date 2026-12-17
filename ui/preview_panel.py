@@ -72,6 +72,8 @@ class PreviewWorker(QThread):
 class PreviewPanel(QWidget):
     """Right-side panel showing image/video preview and metadata."""
 
+    image_ready = pyqtSignal(object, QPixmap)
+
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setMinimumWidth(70)
@@ -81,25 +83,56 @@ class PreviewPanel(QWidget):
         self._preview_generation = 0
         self._selected_preview_path: Path | None = None
         self._current_pixmap: QPixmap | None = None
+        self._compact = False
+        self._details = ""
+        self._compact_details = ""
 
         layout = QVBoxLayout(self)
         self.image_label = QLabel(tr("Select a file to preview"))
+        self._default_image_limit = self.image_label.maximumHeight()
         self.image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.image_label.setMinimumSize(1, 1)
         self.image_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
         self.image_label.setWordWrap(True)
 
         self.info_label = QLabel("")
+        self.info_label.setTextFormat(Qt.TextFormat.PlainText)
         self.info_label.setWordWrap(True)
         self.info_label.setMinimumSize(1, 1)
         self.info_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
 
         layout.addWidget(self.image_label, 1)
         layout.addWidget(self.info_label)
+        self.target_label = QLabel()
+        self.target_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.target_label.setWordWrap(True)
+        self.target_label.setStyleSheet("font-weight: 600; padding: 9px; border: 1px solid #53728c; border-radius: 7px")
+        self.target_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.target_label.hide()
+        layout.addWidget(self.target_label)
+        self._spacer_index = layout.count()
+        layout.addStretch(0)
+
+    def show_target(self, text: str) -> None:
+        self.target_label.setText(text)
+        self.target_label.setVisible(bool(text))
+
+    def set_compact(self, compact: bool) -> None:
+        if self._compact == compact:
+            return
+        self._compact = compact
+        self.layout().setStretch(self._spacer_index, 1 if compact else 0)
+        self.info_label.setStyleSheet("font-weight: 600; padding: 5px 0;" if compact else "")
+        self.info_label.setText(self._compact_details if compact else self._details)
+        self._update_image_preview()
+
+    def thumbnail(self, path: Path) -> QPixmap | None:
+        return self._current_pixmap if self._selected_preview_path == path else None
 
     def show_selection(self, paths: list[Path]) -> None:
         """Update preview for selected paths."""
         self._preview_generation += 1
+        self._details = self._compact_details = ""
 
         if len(paths) != 1:
             self._selected_preview_path = None
@@ -171,6 +204,7 @@ class PreviewPanel(QWidget):
         if payload.get("kind") in {"image", "video"} and payload.get("image") is not None:
             self._current_pixmap = QPixmap.fromImage(payload["image"])
             self._update_image_preview()
+            self.image_ready.emit(path, self._current_pixmap)
         else:
             self._current_pixmap = None
             icon = self.icon_provider.icon(QFileInfo(str(path)))
@@ -179,9 +213,10 @@ class PreviewPanel(QWidget):
 
         duration = payload.get("duration")
         duration_text = tr("\nDuration: {seconds} s", seconds=f"{duration:.1f}") if duration is not None else ""
-        self.info_label.setText(
-            tr("Name: {name}\nPath: {path}\nSize: {size}\nModified: {modified}{duration}", name=path.name, path=path, size=size_text, modified=modified_text, duration=duration_text)
-        )
+        self._compact_details = f"{path.name}\n{path.parent.name}{duration_text}"
+        self._details = tr("Name: {name}\nPath: {path}\nSize: {size}\nModified: {modified}{duration}",
+                           name=path.name, path=path, size=size_text, modified=modified_text, duration=duration_text)
+        self.info_label.setText(self._compact_details if self._compact else self._details)
 
     def shutdown(self) -> None:
         self._preview_generation += 1
@@ -206,11 +241,20 @@ class PreviewPanel(QWidget):
         self._update_image_preview()
 
     def _update_image_preview(self) -> None:
+        if self._compact:
+            # Reserve room for the proposed name directly below the image.
+            limit = max(64, self.height() * 3 // 5)
+            if self._current_pixmap and not self._current_pixmap.isNull():
+                size = self._current_pixmap.size()
+                limit = min(limit, max(32, (self.image_label.width() - 4) * size.height() // size.width() + 4))
+            self.image_label.setMaximumHeight(limit)
+        else:
+            self.image_label.setMaximumHeight(self._default_image_limit)
         if self._current_pixmap is None or self._current_pixmap.isNull():
             return
 
         width = max(1, self.image_label.width() - 4)
-        height = max(1, self.image_label.height() - 4)
+        height = max(1, (self.image_label.maximumHeight() if self._compact else self.image_label.height()) - 4)
         scaled = self._current_pixmap.scaled(
             width,
             height,

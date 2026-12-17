@@ -64,6 +64,7 @@ from core.tags import (
 )
 from ui.file_actions import open_path_with_shell, reveal_path_in_explorer, snapshot_selection
 from ui.i18n import tr, translate_detail
+from ui.tag_icons import TagIcons
 from ui.image_viewer import ImageViewerDialog, get_supported_image_suffixes
 
 
@@ -94,6 +95,7 @@ class TagEditDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.tag_states = dict(initial_states)
+        self.tag_icons = getattr(parent, "tag_icons", None) or TagIcons(self)
         self.available_tags = available_tags
         self.tag_buttons: dict[str, QPushButton] = {}
         self.tag_base_colors: dict[str, str] = {}
@@ -145,6 +147,12 @@ class TagEditDialog(QDialog):
         layout.addWidget(button_box)
 
         self._refresh_chips()
+        self.tag_icons.changed.connect(self._icon_changed)
+
+    def _icon_changed(self, tag: str) -> None:
+        if tag in self.tag_buttons:
+            self.tag_buttons[tag].setIcon(self.tag_icons.icon(tag))
+            self._refresh_chips()
 
     def _rebuild_grid(self) -> None:
         while self.avail_layout.count():
@@ -157,6 +165,7 @@ class TagEditDialog(QDialog):
         all_known = sorted(set(self.available_tags) | set(self.tag_states.keys()), key=tag_sort_key)
         for i, tag in enumerate(all_known):
             btn = QPushButton(tag)
+            self.tag_icons.bind(btn, tag)
             btn.setCheckable(True)
             self.tag_base_colors[tag] = self._BASE_TAG_COLORS[i % len(self._BASE_TAG_COLORS)]
             state = self.tag_states.get(tag, 0)
@@ -234,6 +243,7 @@ class TagEditDialog(QDialog):
             btn.setToolTip(tr("Present in some files. Click to apply to all."))
         else:
             btn.setToolTip(tr("Click to add to all selected files"))
+        btn.setToolTip(btn.toolTip() + " · " + tr("Right-click to choose an icon"))
 
     def _toggle_tag(self, tag: str) -> None:
         current = self.tag_states.get(tag, 0)
@@ -286,8 +296,15 @@ class TagEditDialog(QDialog):
             )
             badge_layout = QHBoxLayout(badge)
             badge_layout.setContentsMargins(6, 2, 6, 2)
+            icon = self.tag_icons.icon(tag)
+            if not icon.isNull():
+                symbol = QLabel()
+                symbol.setPixmap(icon.pixmap(16, 16))
+                symbol.setStyleSheet("border: none; background: transparent;")
+                badge_layout.addWidget(symbol)
             label_text = tr("{tag} (mixed)", tag=tag) if state == 2 else tag
             label = QLabel(label_text)
+            label.setTextFormat(Qt.TextFormat.PlainText)
             label.setStyleSheet(f"color: {chip_text}; font-weight: normal;")
             badge_layout.addWidget(label)
             remove_button = QPushButton("×")
@@ -355,6 +372,7 @@ class FileTreeModel(QAbstractItemModel):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.tagged_records: list[dict] = []
+        self.pending_tags: dict[Path, str] = {}
         self.untagged_records: list[dict] = []
         self.icon_provider = QFileIconProvider()
         self._icon_cache: dict[str, Any] = {}
@@ -450,7 +468,8 @@ class FileTreeModel(QAbstractItemModel):
             record = self.tagged_records[row]
 
         if role == Qt.ItemDataRole.DisplayRole:
-            return record["filename"]
+            pending = self.pending_tags.get(Path(record["path"])) if self.pending_tags else None
+            return f'{record["filename"]}    + {pending}' if pending else record["filename"]
         if role == Qt.ItemDataRole.UserRole:
             return record["path"]
         if role == Qt.ItemDataRole.ToolTipRole:
@@ -540,7 +559,9 @@ class FileListWidget(QWidget):
         """Populate virtual file list, preserving expand/collapse state."""
         tagged_expanded = True
         untagged_expanded = True
-        if self.model.rowCount() == 2:
+        # Both group headers exist even before the first scan. Preserve a
+        # user's choice only once the view has actually had files to show.
+        if self._records_by_path:
             tagged_expanded = self.tree.isExpanded(self.model.index(0, 0))
             untagged_expanded = self.tree.isExpanded(self.model.index(1, 0))
 

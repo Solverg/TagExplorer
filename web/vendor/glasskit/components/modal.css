@@ -1,0 +1,12 @@
+.gk-modal {
+  position: fixed;
+  box-sizing: border-box;
+  inline-size: min(30rem, calc(100% - 2rem));
+  max-block-size: calc(100% - 2rem);
+  overflow: auto;
+  padding: var(--gk-space-5);
+}
+
+.gk-modal:not([open]) { display: none; }
+.gk-modal[open] { animation: gk-enter var(--gk-motion-enter) var(--gk-motion-ease) both; }
+.gk-modal::backdrop { background: rgba(8, 10, 24, 0.65); }

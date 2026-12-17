@@ -1,0 +1,88 @@
+/* Apply one glass layer per visible stack. Use flat for nested controls and edge accents. */
+.gk-glass {
+  --_gk-density: 0;
+  --_gk-blur-scale: 1;
+  --_gk-material-floor: 0;
+  --_gk-floor: max(var(--gk-theme-opacity-floor), var(--gk-quality-opacity-floor), var(--_gk-material-floor));
+  --_gk-background-alpha: 0.94;
+  --_gk-backdrop: none;
+  --_gk-tint: rgba(0, 0, 0, 0);
+  --_gk-edge: rgba(var(--gk-edge-rgb), calc(0.24 * var(--gk-border-strength)));
+  --_gk-shadow: rgba(var(--gk-ink-rgb), calc(0.38 * var(--gk-shadow-strength) * var(--gk-quality-shadow)));
+  box-sizing: border-box;
+  border: 1px solid var(--_gk-edge);
+  border-radius: var(--gk-radius);
+  color: var(--gk-text);
+  background-color: rgba(var(--gk-surface-rgb), var(--_gk-background-alpha));
+  background-image:
+    linear-gradient(154deg, rgba(var(--gk-light-rgb), var(--gk-quality-highlight)), transparent 55%),
+    linear-gradient(138deg, var(--_gk-tint), transparent 85%);
+  box-shadow:
+    inset 0 1px 0 rgba(var(--gk-light-rgb), calc(0.17 * var(--gk-border-strength))),
+    0 8px var(--gk-quality-shadow-blur) -8px var(--_gk-shadow);
+  -webkit-backdrop-filter: var(--_gk-backdrop);
+  backdrop-filter: var(--_gk-backdrop);
+}
+
+/* Preset controls affect the enhanced material. The base above stays readable by itself. */
+@supports (backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px)) {
+  .gk-glass {
+    --_gk-background-alpha: clamp(var(--_gk-floor), calc(var(--gk-opacity) + var(--_gk-density)), 0.98);
+    --_gk-backdrop: var(--gk-static-backdrop,
+      blur(min(var(--gk-quality-blur), calc(var(--gk-blur) * var(--_gk-blur-scale))))
+      saturate(min(var(--gk-quality-saturation), var(--gk-saturation)))
+      brightness(var(--gk-backdrop-brightness)));
+  }
+}
+
+.gk-glass:where([data-gk-material="satin"]) {
+  --_gk-density: -0.06;
+  --_gk-blur-scale: 0.56;
+}
+
+.gk-glass:where([data-gk-material="crystal"]) {
+  --_gk-density: -0.12;
+  --_gk-blur-scale: 0.25;
+}
+
+.gk-glass:where([data-gk-material="dense"]) {
+  --_gk-density: 0.17;
+  --_gk-material-floor: 0.72;
+}
+
+.gk-glass:where([data-gk-tone="iris"]) { --_gk-tint: rgba(134, 100, 255, var(--gk-tone-alpha)); }
+.gk-glass:where([data-gk-tone="ocean"]) { --_gk-tint: rgba(61, 165, 255, var(--gk-tone-alpha)); }
+.gk-glass:where([data-gk-tone="mint"]) { --_gk-tint: rgba(55, 213, 185, var(--gk-tone-alpha)); }
+.gk-glass:where([data-gk-tone="ember"]) { --_gk-tint: rgba(249, 155, 103, var(--gk-tone-alpha)); }
+
+.gk-glass:where([data-gk-material="flat"]) {
+  --_gk-background-alpha: 0.88;
+  --_gk-backdrop: none;
+}
+
+@media (prefers-contrast: more) {
+  .gk-glass {
+    background-color: rgba(var(--gk-surface-rgb), 0.98);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .gk-glass {
+    background-color: rgb(var(--gk-surface-rgb));
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .gk-glass {
+    background: Canvas;
+    color: CanvasText;
+    border-color: ButtonText;
+    box-shadow: none;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}

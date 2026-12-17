@@ -1,7 +1,7 @@
 # TagExplorer
 
 ![Python Version](https://img.shields.io/badge/python-3.10%2B-blue.svg)
-![Framework](https://img.shields.io/badge/PyQt6-GUI-green.svg)
+![Framework](https://img.shields.io/badge/Tauri_2-WebView2-green.svg)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-lightgrey.svg)
 ![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)
 
@@ -12,14 +12,14 @@ without a hidden metadata database.
 
 ## Key Features
 
-- Native Windows 10/11 desktop UI with application-owned dark and light themes,
-  independent of the Windows system color theme.
+- Windows 10/11 desktop app with a Tauri 2 shell and GlassKit dark and light themes.
 - English and Russian interface languages, switchable at any time under
-  `Options > Language`; the choice is remembered between launches.
+  **Settings → Language**. The choice is remembered between launches.
 - Folder navigation with quick access locations, drive roots, direct scans, and
   recursive scans.
 - Fast tag filtering with AND / OR logic plus NOT exclusions.
 - Batch tag editing with conflict-safe renames.
+- Drag-to-tag sorter in list and tile views, with optional symbols for tags.
 - Virtualized list and tile views for large folders.
 - Image and video previews using PyQt6 image readers and OpenCV.
 - Built-in full image viewer with keyboard navigation.
@@ -28,7 +28,7 @@ without a hidden metadata database.
 
 ## Tag Filtering
 
-Use the `File tags` / `Folder tags` switch above the tag panel to change what
+Use the **Files / Folders** switch above the tag panel to change what
 is scanned and edited without restarting. Folder mode lists the subfolders of
 the current folder and reads tags only from their own names; tags in files
 inside them do not affect the folder results. Double-click a folder to open
@@ -58,11 +58,48 @@ different folder. Recursive scans include hidden folders and folders with
 names such as `Windows` or `node_modules`, while avoiding directory links and
 Windows reparse points. Scanning large trees may therefore take longer.
 
+## Sorter and tag icons
+
+In **Files** mode, select **Sorter** or press **Ctrl+T**. Use
+**Filters** to show the regular filter panel while sorting.
+
+- Drag a file or a selection onto one of the six floating tags. Turn the
+  mouse wheel while dragging to change pages. After a page change, move
+  the pointer over the intended tag before releasing. **Esc** cancels a drag.
+- For several tags, select files and press **T**. Click tags or use **1–6**
+  clockwise from the top. Use the page arrows or the left and right keys.
+  **Esc** closes the ring and keeps the additions in the draft.
+- **All tags** or **/** opens search. Choose an existing tag or type a new
+  name and click **Add**. **Shift+Enter** adds a tag and keeps search
+  open. In a folder with no tags, **T** opens search directly.
+- The sorter remembers the page for each folder. Tags used in the sorter
+  stay available across folders for the current session. **Ctrl+Z** undoes
+  the most recent addition for the whole selection.
+
+**Apply** shows the old and proposed names across all folders. Confirm the
+checked rows to rename those files in place. Unchecked rows remain in the
+draft. The draft is kept in memory until you apply it, discard it, or close
+the app after confirming. Closing the ring or switching views is safe.
+If you rename a folder in TagExplorer, pending tags and undo history follow
+the files inside it. If you cancel the automatic scan after a rename or
+deletion, press **F5** to load the updated list.
+
+Right-click a tag in the filter panel, tag editor, search results, or the
+ring opened with **T** to choose a symbol. **No icon** removes it. Symbols
+are saved in local settings for the exact spelling of each tag, including
+case. Only the tag text goes into filenames.
+
 ## Appearance and Navigation
 
-TagExplorer uses its own dark theme by default instead of following the Windows
-system theme. Switch between dark and light themes via `View > Theme`; the
-selection is saved for future launches.
+TagExplorer starts in dark mode by default. Use the sun or moon in the top bar
+to switch themes. Settings controls glass quality, language and tag placement.
+Low quality disables backdrop blur. The WebView respects the reduced motion
+and reduced transparency preferences it receives from the system.
+
+Use **Ctrl+O** to choose a folder, **Alt+Left / Right** to navigate, **Ctrl+F**
+to search names, **F5** to rescan and **Esc** to cancel a scan. Click a column
+header to sort. Ctrl and Shift extend selections. Press **F2** to rename
+one item. The preview pane can be toggled from the top bar.
 
 In the full image viewer, use `Right` / `D` for the next image and `Left` / `A`
 for the previous image. A short key press moves by one image, while holding the
@@ -71,27 +108,68 @@ key continues navigating after a short delay.
 ## Tech Stack
 
 - Python 3.10+
-- PyQt6
+- Tauri 2, Rust, WebView2 and GlassKit
+- PyQt6 for image decoding, settings, platform paths and the legacy UI
 - SQLCipher through `sqlcipher3-wheels`
 - OpenCV through `opencv-python`
-- PyInstaller onefile Windows application and Inno Setup installer
+- PyInstaller onefile worker and Inno Setup installer
+
+The Rust executable embeds `web/`, hosts the window, opens the native folder
+picker and indexes the current scan for filtering, sorting and search.
+It owns one private Python worker (`desktop_engine.py`) connected by stdin and
+stdout. File identities and rename plans stay in that worker. File actions
+refer to a scan revision and row IDs. Rename confirmations also identify the
+specific plan shown for review. The worker checks the selected objects again
+before writing. Existing SQLCipher data, language, theme and tag symbols
+use the same locations as the Qt frontend.
+
+The local GlassKit 0.1.0 distribution (commit `6afddbb`) is in
+`web/vendor/glasskit`. It includes the built CSS and JavaScript, the MIT
+license and the mountain lake backdrop from the playground. To refresh it,
+run `npm.cmd ci` and `npm.cmd run check` in the GlassKit checkout, then run
+`tools\sync-glasskit.ps1 -GlassKitRoot <path>` from this repo and review the
+diff. Ordinary app builds require no Node.js, CDN or local web server.
 
 ## Installation
+
+Install the Windows x64 MSVC Rust toolchain (Rust 1.92+), Visual Studio C++
+Build Tools with the Windows SDK, the Microsoft Edge WebView2 Runtime and
+Python 3.11 x64.
 
 ```powershell
 git clone https://github.com/Solverg/TagExplorer.git
 cd TagExplorer
-python -m venv .venv
+py -3.11 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip setuptools wheel
-python -m pip install -r requirements.txt
+python -m pip install -r requirements-release-win-amd64-py311.txt
 ```
 
 Run from source:
 
 ```powershell
-python main.py
+cargo run --locked --manifest-path src-tauri/Cargo.toml
 ```
+
+Debug builds look for Python in `.venv`, then in `.codex-python/release-venv`.
+`python main.py` still launches the earlier Qt interface. Packaged builds use
+the adjacent `TagExplorerEngine.exe`. Keep both executables together.
+
+## Updating TagExplorer
+
+The installed Tauri app checks GitHub Releases once at startup. When a newer
+stable version is available, its version number appears beside **Settings**.
+Click it to see the download size and release notes. In **Settings** you can
+turn off **Check for updates at startup** or run **Check for updates** manually.
+Automatic checks stay quiet when offline. Manual checks show errors and let
+you retry.
+
+Apply or discard pending tag edits before updating. Choose **Download** and
+wait for verification, then choose **Install and restart** when ready.
+Closing the update dialog or pressing **Esc** before confirmation cancels
+the update and discards the download. Windows will request administrator
+approval for installation. After a successful install and health check,
+TagExplorer reopens.
 
 ## Release Build
 
@@ -125,7 +203,14 @@ cannot automatically locate every portable copy.
 
 The in-app updater checks `Solverg/TagExplorer` and accepts release tags in
 `v1.2.3` or `1.2.3` format. The release tag must match `APP_VERSION` in
-`main.py` and the version resource in `version_info.txt`.
+`main.py`, the version resource in `version_info.txt`, `src-tauri/Cargo.toml`
+and `src-tauri/tauri.conf.json`. Refresh the crate entry in Cargo.lock.
+Before publishing, verify that GitHub reports the exact size and a
+`sha256:` digest for the uploaded `TagExplorer.exe` bridge. The updater
+requires both fields and the download URL for that tag. It checks the
+download against the release metadata before running the bridge health
+check. The Tauri app rechecks the staged file when the user confirms
+installation. This relies on the integrity of the GitHub release account.
 
 The committed `requirements.txt` pins direct dependencies, and
 `requirements-release-win-amd64-py311.txt` pins the known transitive dependency
@@ -148,18 +233,23 @@ python -m pip install --require-hashes -r requirements-lock-win-amd64-py311.txt
 Run these before building or publishing:
 
 ```powershell
-python main.py --healthcheck
+$env:QT_QPA_PLATFORM = 'offscreen'
 python -m unittest discover -s tests -v
+cargo test --locked --manifest-path src-tauri/Cargo.toml
+python tools/smoke-desktop.py
 python tools/smoke-installer.py
 ```
 
+Run both smoke tests after building. The desktop check launches a hidden
+WebView2 with a disposable profile and verifies search, thumbnail decoding,
+the sorter's selected image with the preview pane hidden and Ctrl+Z in the ring.
 The installer smoke test builds an isolated non-admin test variant. It does
 not replace the manual administrator/UAC and real 1.2.0 update checks below.
 
 ## Release Smoke Checklist
 
 - Build inside a clean Windows virtual environment.
-- Confirm `python main.py` launches from source in the release environment.
+- Launch the Tauri app from source and check that both processes exit together.
 - Install `TagExplorer-Setup.exe` in a clean Windows account and verify the
   shortcuts, uninstall entry, and launch from Program Files.
 - Upgrade a real 1.2.0 standalone executable through its in-app updater,
@@ -167,28 +257,29 @@ not replace the manual administrator/UAC and real 1.2.0 update checks below.
   executable is removed only after installation succeeds.
 - Cancel the UAC prompt and installer separately, and verify the standalone
   executable remains usable. Exercise a subsequent update of the installed app.
+- Cancel a download in progress and again after verification. Confirm the
+  app stays open, then retry and confirm installation explicitly.
 - Confirm settings and cache remain available after the upgrade and that
   uninstalling leaves user data intact.
 - Confirm SQLCipher is active and cache creation does not fall back to
   plaintext SQLite.
 - Choose a folder through the UI.
 - Run a direct scan.
-- Enable recursive mode or use "Scan Folder Recursively" and run a recursive
-  scan.
+- Enable **Subfolders** and run a recursive scan.
 - Close the app during a long scan, then reopen it and confirm the app exits
   cleanly and the cache is still usable.
 - Reopen the app and confirm cached results for the scanned folder appear
   correctly.
 - Exercise AND, OR, and NOT tag filtering.
 - Exercise file type filters for images, video, audio, and documents.
-- Switch between dark and light themes from `View > Theme`, restart the app,
+- Switch between dark and light themes in the top bar, restart the app,
   and confirm the selected theme persists.
 - Confirm the UI remains readable when Windows uses non-default or custom color
   theme settings.
 - Open image previews and the full image viewer.
 - In the full image viewer, confirm a short `Right` / `D` or `Left` / `A` key
   press advances one image and holding the key continues navigation.
-- Open GIF previews and confirm GIFs loop in the full image viewer.
+- Check animated GIFs in the full image viewer. Files over 24 MiB use a still preview.
 - Open video previews to exercise OpenCV and the multiprocessing worker.
 - Batch add tags and batch remove tags, confirming the file view keeps its
   scroll position after refresh.
@@ -200,9 +291,7 @@ not replace the manual administrator/UAC and real 1.2.0 update checks below.
 - Open a file.
 - Open a file location in Explorer.
 - Check `QImageReader.supportedImageFormats()` includes expected image formats.
-- Confirm the application starts with `console=False`.
-- Confirm startup failures are logged to
-  `%LOCALAPPDATA%\Solverg\TagExplorer\logs\startup.log`.
+- Confirm that no console window opens and that a missing worker is reported.
 - Check the installed executable Properties dialog contains the release version.
 - After the release exists on GitHub, confirm the installed version reports no
   update; repeat update installation when a newer release is published.

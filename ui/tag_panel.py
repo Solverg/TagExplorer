@@ -19,6 +19,7 @@ from PyQt6.QtWidgets import (
 
 from core.tags import tag_sort_key
 from ui.i18n import tr
+from ui.tag_icons import TagIcons
 from ui.theme import (
     DEFAULT_THEME,
     ThemeName,
@@ -188,8 +189,12 @@ class TagFilterButton(QPushButton):
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setToolTip(tr("Click to include tag · click 🚫 to exclude from results"))
+        self.update_tooltip()
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+
+    def update_tooltip(self) -> None:
+        self.setToolTip(self.text() + "\n" + tr("Click to include tag · click 🚫 to exclude from results")
+                        + "\n" + tr("Right-click to choose an icon"))
 
     def _exclude_button_rect(self) -> QRect:
         """Square zone on the right where the × is drawn."""
@@ -315,7 +320,11 @@ class TagFilterButton(QPushButton):
         p.setFont(font)
         p.setPen(text_col)
         label_rect = QRect(int(h * 0.45), 0, sep_x - int(h * 0.45), h)
-        p.drawText(label_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self.text())
+        if not self.icon().isNull():
+            self.icon().paint(p, label_rect.x(), (h - 16) // 2, 16, 16)
+            label_rect.adjust(20, 0, 0, 0)
+        label = p.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight, label_rect.width())
+        p.drawText(label_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, label)
 
         # ── × button zone ────────────────────────────────────────────────
         x_rect = QRect(sep_x, 0, h, h)
@@ -393,6 +402,7 @@ class ActiveFilterRow(QWidget):
         tags: list[str],
         remove_callback,
         stylesheet: str,
+        icons: TagIcons,
     ) -> None:
         scroll_bar = self.scroll_area.horizontalScrollBar()
         scroll_value = scroll_bar.value()
@@ -406,6 +416,7 @@ class ActiveFilterRow(QWidget):
         spacing = 6
         for tag in tags:
             chip = QPushButton(f"{tag}  ×", self.content)
+            chip.setIcon(icons.icon(tag))
             chip.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             chip.setToolTip(tr("Remove this filter"))
             chip.clicked.connect(lambda _checked=False, tag=tag: remove_callback(tag))
@@ -448,6 +459,8 @@ class TagPanel(QWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self.icons = TagIcons(self)
+        self.icons.changed.connect(self._icon_changed)
         self._theme_name: ThemeName = DEFAULT_THEME
         self._tag_buttons: dict[str, TagFilterButton] = {}
         self._tag_base_colors: dict[str, str] = {}
@@ -515,6 +528,11 @@ class TagPanel(QWidget):
         self._update_active_filters()
         self.mode_toggle.update()
 
+    def _icon_changed(self, tag: str) -> None:
+        if tag in self._tag_buttons:
+            self._tag_buttons[tag].setIcon(self.icons.icon(tag))
+            self._update_active_filters()
+
     def set_tags(self, tags: list[str], preserve_selection: bool = True) -> None:
         """Render sorted unique tags as selectable rounded buttons."""
         active_states = {
@@ -533,6 +551,7 @@ class TagPanel(QWidget):
         columns = 3
         for index, tag in enumerate(sorted(set(tags) | active_states.keys(), key=tag_sort_key)):
             button = TagFilterButton(tag)
+            self.icons.bind(button, tag)
             button.setCheckable(True)
             button.setMinimumHeight(28)
             button.clicked.connect(lambda _checked=False, tag=tag: self._on_tag_clicked(tag))
@@ -563,6 +582,9 @@ class TagPanel(QWidget):
                 # Palette notifications can arrive while Qt is destroying child widgets.
                 if "has been deleted" not in str(exc):
                     raise
+
+    def available_tags(self) -> list[str]:
+        return list(self._tag_buttons)
 
     def selected_tags(self) -> list[str]:
         """Return selected tags in stable alphabetical order from initial tag mapping."""
@@ -657,11 +679,13 @@ class TagPanel(QWidget):
             included_tags,
             self._remove_filter,
             self._build_chip_stylesheet("include"),
+            self.icons,
         )
         self.exclude_filters_row.set_tags(
             excluded_tags,
             self._remove_filter,
             self._build_chip_stylesheet("exclude"),
+            self.icons,
         )
         self.include_filters_row.setVisible(bool(included_tags))
         self.exclude_filters_row.setVisible(bool(excluded_tags))

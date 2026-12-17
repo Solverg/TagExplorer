@@ -180,9 +180,14 @@ def build_palette(theme_name: ThemeName) -> QPalette:
 def apply_application_theme(app: QApplication, theme_name: ThemeName) -> None:
     """Apply the selected theme without consulting the OS color scheme."""
     normalized = normalize_theme_name(theme_name)
+    stylesheet = build_app_stylesheet(normalized)
+    # Startup and each window request the same theme. Re-polishing every
+    # existing widget while closed Qt windows are being disposed is unsafe.
+    if app.styleSheet() == stylesheet:
+        return
     app.setStyle("Fusion")
     app.setPalette(build_palette(normalized))
-    app.setStyleSheet(build_app_stylesheet(normalized))
+    app.setStyleSheet(stylesheet)
 
 
 def secondary_action_button_stylesheet(theme_name: ThemeName = DEFAULT_THEME) -> str:

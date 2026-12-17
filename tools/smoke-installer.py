@@ -1,6 +1,7 @@
 """Exercise the real installer and update bridge in an isolated, non-admin directory."""
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -8,10 +9,13 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import time
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from core.updater import run_downloaded_exe_healthcheck, validate_downloaded_exe  # noqa: E402
+from core.updater import (  # noqa: E402
+    Update, download_update, run_downloaded_exe_healthcheck, validate_downloaded_exe, verify_staged_update,
+)
 from main import APP_VERSION  # noqa: E402
 
 
@@ -81,7 +85,16 @@ def main() -> None:
             raise RuntimeError("The installer or cleanup did not produce the expected result.")
         # Repeat with the installed executable at the same path as the old app;
         # this is the case where stale PyInstaller state refers to that path.
-        shutil.copyfile(bridge_source, bridge)
+        # Exercise the installed updater's real staging and both checksum checks.
+        # Only the HTTP response is replaced, using the non-admin test bridge.
+        with bridge_source.open("rb") as source:
+            digest = hashlib.file_digest(source, "sha256").hexdigest()
+        update = Update(f"v{APP_VERSION}", bridge_source.stat().st_size, digest)
+        with bridge_source.open("rb") as response, patch("core.updater.tempfile.tempdir", str(root)), \
+                patch("core.updater.urllib.request.urlopen", return_value=response):
+            response.headers = {"content-length": str(update.size)}
+            bridge = download_update(update)
+        verify_staged_update(bridge, update)
         result = subprocess.run([str(bridge), "--apply-update", str(installed)], env=env, timeout=180)
         if result.returncode != 0:
             raise RuntimeError(f"Installed upgrade failed ({result.returncode}): {error.read_text() if error.exists() else 'no error details'}")

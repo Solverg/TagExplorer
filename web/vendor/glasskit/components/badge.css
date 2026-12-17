@@ -1,0 +1,16 @@
+.gk-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--gk-space-1);
+  padding: var(--gk-space-1) var(--gk-space-2);
+  border: 1px solid rgba(var(--gk-edge-rgb), 0.22);
+  border-radius: 999px;
+  background-color: rgba(var(--gk-edge-rgb), 0.09);
+  color: var(--gk-text);
+  font: 600 0.75rem / 1.1 var(--gk-font);
+}
+
+.gk-badge:where([data-gk-tone="iris"]) { background-color: rgba(134, 100, 255, 0.22); }
+.gk-badge:where([data-gk-tone="ocean"]) { background-color: rgba(61, 165, 255, 0.22); }
+.gk-badge:where([data-gk-tone="mint"]) { background-color: rgba(55, 213, 185, 0.18); }
+.gk-badge:where([data-gk-tone="ember"]) { background-color: rgba(249, 155, 103, 0.19); }

@@ -1,0 +1,23 @@
+.gk-sidebar {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--gk-space-2);
+  padding: var(--gk-space-2);
+}
+
+.gk-sidebar-item {
+  display: flex;
+  align-items: center;
+  gap: var(--gk-space-3);
+  min-block-size: 2.5rem;
+  padding: var(--gk-space-2) var(--gk-space-3);
+  border-radius: min(var(--gk-radius), 12px);
+  color: var(--gk-muted);
+  text-decoration: none;
+}
+
+.gk-sidebar-item:where(:hover, [aria-current]:not([aria-current="false"])) {
+  background: rgba(var(--gk-edge-rgb), 0.13);
+  color: var(--gk-text);
+}

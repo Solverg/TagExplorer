@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ui.i18n import tr
+from ui.i18n import tr, translate_detail
 
 import logging
 import os
@@ -23,13 +23,13 @@ from PyQt6.QtWidgets import (
 )
 
 from core.updater import (
-    ASSET_NAME,
+    Update,
     UpdateError,
+    discard_update,
     download_update,
     fetch_latest_release,
-    find_release_asset_url,
     is_frozen,
-    parse_version,
+    select_update,
 )
 
 logger = logging.getLogger(__name__)
@@ -38,7 +38,7 @@ logger = logging.getLogger(__name__)
 class UpdateChecker(QThread):
     """Background thread that checks GitHub Releases for a newer version."""
 
-    update_available = pyqtSignal(str, str)
+    update_available = pyqtSignal(object)
     no_update = pyqtSignal(str)
     check_failed = pyqtSignal(str)
 
@@ -49,31 +49,13 @@ class UpdateChecker(QThread):
     def run(self) -> None:
         try:
             data = fetch_latest_release()
-            latest_tag = str(data.get("tag_name", "")).strip()
-            if not latest_tag:
-                raise UpdateError("GitHub release response did not contain a version tag.")
-
-            if data.get("draft") or data.get("prerelease"):
-                self.no_update.emit(latest_tag)
+            update = select_update(data, self.current_version)
+            if self.isInterruptionRequested():
                 return
-
-            latest_version = parse_version(latest_tag)
-            current_version = parse_version(self.current_version)
-            if latest_version is None:
-                raise UpdateError(f"Unsupported GitHub release tag: {latest_tag}.")
-            if current_version is None:
-                raise UpdateError(f"Unsupported current app version: {self.current_version}.")
-
-            if latest_version <= current_version:
-                self.no_update.emit(latest_tag)
-                return
-
-            download_url = find_release_asset_url(data)
-            if not download_url:
-                raise UpdateError(f"Release {latest_tag} does not include {ASSET_NAME}.")
-
-            if not self.isInterruptionRequested():
-                self.update_available.emit(latest_tag, download_url)
+            if update:
+                self.update_available.emit(update)
+            else:
+                self.no_update.emit("" if data.get("draft") or data.get("prerelease") else data["tag_name"])
         except UpdateError as exc:
             logger.info("Update check failed: %s", exc)
             if not self.isInterruptionRequested():
@@ -89,9 +71,9 @@ class UpdateDownloader(QThread):
 
     progress = pyqtSignal(int)
 
-    def __init__(self, download_url: str) -> None:
+    def __init__(self, release: Update) -> None:
         super().__init__()
-        self.download_url = download_url
+        self.release = release
         self.staged_path: Path | None = None
         self.error_message = ""
         self._percent = -1
@@ -105,7 +87,7 @@ class UpdateDownloader(QThread):
 
     def run(self) -> None:
         try:
-            self.staged_path = download_update(self.download_url, self._report_progress)
+            self.staged_path = download_update(self.release, self._report_progress)
         except Exception as exc:  # noqa: BLE001
             self.error_message = str(exc)
 
@@ -113,22 +95,21 @@ class UpdateDownloader(QThread):
 class UpdateDialog(QDialog):
     """Prompt the user to download and install an available update."""
 
-    def __init__(self, version: str, download_url: str, parent: Any = None) -> None:
+    def __init__(self, release: Update, parent: Any = None) -> None:
         super().__init__(parent)
-        self.version = version
-        self.download_url = download_url
+        self.release = release
         self.downloader: UpdateDownloader | None = None
         self._cancelled = False
 
         self.setWindowTitle(tr("Update Available"))
-        self.setFixedSize(420, 178)
+        self.setMinimumSize(420, 178)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(18, 16, 18, 16)
         layout.setSpacing(10)
 
         self.info_label = QLabel(
-            tr("<b>TagExplorer {version} is available.</b><br><br>Install the update now?", version=version)
+            tr("<b>TagExplorer {version} is available.</b><br><br>Install the update now?", version=release.tag)
         )
         self.info_label.setWordWrap(True)
         layout.addWidget(self.info_label)
@@ -158,7 +139,7 @@ class UpdateDialog(QDialog):
         self.progress_bar.show()
         self.info_label.setText(tr("Downloading update..."))
 
-        self.downloader = UpdateDownloader(self.download_url)
+        self.downloader = UpdateDownloader(self.release)
         self.downloader.progress.connect(self.progress_bar.setValue)
         self.downloader.finished.connect(self._download_finished)
         self.downloader.start()
@@ -175,6 +156,8 @@ class UpdateDialog(QDialog):
 
     def _download_finished(self) -> None:
         if self._cancelled:
+            if self.downloader and self.downloader.staged_path:
+                discard_update(self.downloader.staged_path)
             super().reject()
         elif self.downloader is not None:
             if self.downloader.staged_path is None:
@@ -183,7 +166,9 @@ class UpdateDialog(QDialog):
                 self.apply_update(str(self.downloader.staged_path))
 
     def show_error(self, error_message: str) -> None:
-        self.info_label.setText(tr("Update failed: {error}", error=error_message))
+        self.info_label.setText(tr("Update failed: {error}", error=translate_detail(error_message)))
+        self.progress_bar.hide()
+        self.update_button.setEnabled(True)
         self.cancel_button.setEnabled(True)
         self.cancel_button.setText(tr("Close"))
 
@@ -205,6 +190,7 @@ class UpdateDialog(QDialog):
 
         main_window = self.parentWidget()
         if main_window is not None and not main_window.close():
+            discard_update(Path(new_exe_path))
             self.show_error("Could not close TagExplorer. Wait for the scan to finish and retry.")
             return
         try:
@@ -215,6 +201,7 @@ class UpdateDialog(QDialog):
                 env={**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"},
             )
         except OSError as exc:
+            discard_update(Path(new_exe_path))
             self.show_error(f"Could not start the installer; reopen TagExplorer to retry: {exc}")
             return
         QApplication.quit()
