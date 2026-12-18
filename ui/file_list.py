@@ -795,7 +795,7 @@ class FileListWidget(QWidget):
         if not selected_paths:
             return
         try:
-            selection = snapshot_selection(selected_paths, self._records_by_path, False)
+            selection = snapshot_selection(selected_paths, self._records_by_path, False, for_delete=True)
         except FileOperationError as exc:
             QMessageBox.warning(self, tr("Delete"), translate_detail(exc))
             return
@@ -886,7 +886,8 @@ class FileListWidget(QWidget):
         selected_folder_mode = self.folder_mode
         operation = RenameOperation(source_path, target_path, expected, selected_folder_mode)
         try:
-            return safe_rename(operation)
+            safe_rename(operation)
+            return target_path
         except TargetExistsError:
             suggested_path = unique_path(target_path, is_directory=self.folder_mode)
             reply = QMessageBox.question(
@@ -900,7 +901,8 @@ class FileListWidget(QWidget):
                 raise FileOperationError("Rename cancelled because the target already exists.")
             if self.folder_mode != selected_folder_mode:
                 raise FileOperationError("The mode changed. Refresh and try again.")
-            return safe_rename(RenameOperation(source_path, suggested_path, expected, selected_folder_mode))
+            safe_rename(RenameOperation(source_path, suggested_path, expected, selected_folder_mode))
+            return suggested_path
 
     def _build_filename(self, path: Path, tags: list[str]) -> str:
         return build_tagged_filename(path, tags, self.tags_at_start, is_directory=self.folder_mode)

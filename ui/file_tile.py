@@ -333,7 +333,8 @@ class ThumbnailManager:
         buf = QBuffer(ba)
         if not buf.open(QIODevice.OpenModeFlag.WriteOnly):
             return
-        if not image.save(buf, "JPG", 80):
+        fmt, quality = ("PNG", -1) if image.hasAlphaChannel() else ("JPG", 80)
+        if not image.save(buf, fmt, quality):
             return
         self._pending_thumbnail_blobs[path] = (path, bytes(ba.data()), version)
         if len(self._pending_thumbnail_blobs) >= 100:
@@ -1148,7 +1149,8 @@ class FileTileWidget(QWidget):
         selected_folder_mode = self.folder_mode
         operation = RenameOperation(source_path, target_path, expected, selected_folder_mode)
         try:
-            return safe_rename(operation)
+            safe_rename(operation)
+            return target_path
         except TargetExistsError:
             suggested_path = unique_path(target_path, is_directory=self.folder_mode)
             reply = QMessageBox.question(
@@ -1162,7 +1164,8 @@ class FileTileWidget(QWidget):
                 raise FileOperationError("Rename cancelled because the target already exists.")
             if self.folder_mode != selected_folder_mode:
                 raise FileOperationError("The mode changed. Refresh and try again.")
-            return safe_rename(RenameOperation(source_path, suggested_path, expected, selected_folder_mode))
+            safe_rename(RenameOperation(source_path, suggested_path, expected, selected_folder_mode))
+            return suggested_path
 
     def _rename_files(self) -> None:
         selected_paths = self.selected_paths()
@@ -1207,7 +1210,7 @@ class FileTileWidget(QWidget):
         if not selected_paths:
             return
         try:
-            selection = snapshot_selection(selected_paths, self._records_by_path(), False)
+            selection = snapshot_selection(selected_paths, self._records_by_path(), False, for_delete=True)
         except FileOperationError as exc:
             QMessageBox.warning(self, tr("Delete"), translate_detail(exc))
             return

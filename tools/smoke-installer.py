@@ -44,20 +44,19 @@ def main() -> None:
         run(iscc, "/Qp", "/DTestMode=1", f"/DAppVersion={APP_VERSION}",
             f"/DAppExe={app}", f"/DOutputDir={output}", ROOT / "installer/TagExplorer.iss")
         setup = output / "TagExplorer-Setup.exe"
-        cleaner = root / "cleaner.exe"
+        cleaner = ROOT / "installer/BridgeCleaner.ps1"
         legacy = root / "папка с пробелами/TagExplorer.exe"
         legacy.parent.mkdir()
         old_source = root / "old.cs"
         old_source.write_text((ROOT / "tests/fixtures/update_fake_app.cs").read_text(encoding="utf-8")
                               .replace("1.3.0.0", "1.2.0.0").replace("1.3.0", "1.2.0"), encoding="utf-8")
         run(compiler, "/nologo", "/target:winexe", "/platform:x64", f"/out:{legacy}", old_source)
-        run(compiler, "/nologo", "/target:winexe", "/platform:x64", f"/out:{cleaner}", ROOT / "installer/BridgeCleaner.cs")
         version = root / "version.txt"
         version.write_text(APP_VERSION, encoding="ascii")
         bridge = legacy.parent / "TagExplorer_new.exe"
         run(compiler, "/nologo", "/target:winexe", "/platform:x64", "/define:TEST_MODE",
             "/reference:System.Windows.Forms.dll", f"/out:{bridge}", f"/resource:{setup},TagExplorer-Setup.exe",
-            f"/resource:{cleaner},BridgeCleaner.exe", f"/resource:{version},version.txt", ROOT / "installer/UpdateBridge.cs")
+            f"/resource:{cleaner},BridgeCleaner.ps1", f"/resource:{version},version.txt", ROOT / "installer/UpdateBridge.cs")
         bridge_source = root / "bridge-source.exe"
         shutil.copyfile(bridge, bridge_source)
         validate_downloaded_exe(bridge)

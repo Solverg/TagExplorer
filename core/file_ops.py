@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 import os
 import stat as stat_module
 import uuid
-from dataclasses import dataclass
+from collections.abc import Iterator, Mapping, MutableMapping
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from core.tags import split_filename
 
@@ -20,6 +23,35 @@ WINDOWS_RESERVED_NAMES = frozenset(
     | {f"LPT{i}" for i in range(1, 10)}
 )
 MAX_WINDOWS_LEGACY_PATH = 260
+
+
+_Value = TypeVar("_Value")
+
+
+class PathMap(MutableMapping[Path, _Value]):
+    """Keep original paths but compare them like rename targets.
+
+    WindowsPath uses Unicode lower(), which can turn one character into two.
+    NTFS can store both spellings (for example İ.txt and i + combining dot).
+    """
+
+    def __init__(self) -> None:
+        self._items: dict[str, tuple[Path, _Value]] = {}
+
+    def __getitem__(self, path: Path) -> _Value:
+        return self._items[path_key(path)][1]
+
+    def __setitem__(self, path: Path, value: _Value) -> None:
+        self._items[path_key(path)] = (path, value)
+
+    def __delitem__(self, path: Path) -> None:
+        del self._items[path_key(path)]
+
+    def __iter__(self) -> Iterator[Path]:
+        return (path for path, _ in self._items.values())
+
+    def __len__(self) -> int:
+        return len(self._items)
 
 
 class FileOperationError(OSError):
@@ -59,6 +91,8 @@ class FileIdentity:
     mode: int | None = None
     is_symlink: bool | None = None
     is_reparse_point: bool | None = None
+    content_digest: bytes | None = None
+    full_digest: bool = False
 
     @classmethod
     def from_stat(cls, stat_result: os.stat_result) -> "FileIdentity":
@@ -95,6 +129,7 @@ class FileIdentity:
             (self.device_id, current.device_id),
             (self.inode, current.inode),
             (self.size, current.size),
+            (self.content_digest, current.content_digest),
             (self.modified_time_ns, current.modified_time_ns),
             (self.mode, current.mode),
             (self.is_symlink, current.is_symlink),
@@ -104,6 +139,37 @@ class FileIdentity:
         if not known:
             return True
         return all(expected == actual for expected, actual in known)
+
+
+def coarse_timestamp(ns: int | None) -> bool:
+    # FAT-family volumes can round distinct writes to the same two-second tick.
+    return os.name == "nt" and ns is not None and ns % 2_000_000_000 == 0
+
+
+def snapshot_content(path: Path, identity: FileIdentity, *, full: bool = False) -> FileIdentity:
+    """Supplement ambiguous timestamps only for selected files, never a whole scan."""
+    if not coarse_timestamp(identity.modified_time_ns):
+        return identity
+    try:
+        with path.open("rb") as stream:
+            # A destructive confirmation must also cover changes between samples.
+            # Keep ordinary tag operations bounded on large videos and archives.
+            block = 256 * 1024
+            size = identity.size or 0
+            if full:
+                digest = hashlib.sha256()
+                while chunk := stream.read(block):
+                    digest.update(chunk)
+            elif size <= block * 3:
+                digest = hashlib.sha256(stream.read(block * 3))
+            else:
+                digest = hashlib.sha256()
+                for offset in (0, (size - block) // 2, size - block):
+                    stream.seek(offset)
+                    digest.update(stream.read(block))
+    except OSError as exc:
+        raise FileOperationError(f"Could not verify file contents: {exc}") from exc
+    return replace(identity, content_digest=digest.digest(), full_digest=full)
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,10 +189,12 @@ class BatchRenameError(FileOperationError):
         *,
         failed_operation: RenameOperation | None = None,
         rollback_errors: list[str] | None = None,
+        restored: Mapping[Path, FileIdentity] | None = None,
     ) -> None:
         super().__init__(message)
         self.failed_operation = failed_operation
         self.rollback_errors = rollback_errors or []
+        self.restored = restored or {}
 
 
 def validate_filename(name: str) -> None:
@@ -197,6 +265,8 @@ def ensure_current_regular_file(path: Path, expected: FileIdentity | None = None
         raise FileOperationError("Refusing to operate on a Windows reparse point.")
     if not stat_module.S_ISREG(stat_result.st_mode):
         raise FileOperationError("Selected path is no longer a regular file.")
+    if expected is not None and expected.content_digest is not None:
+        current = snapshot_content(path, current, full=expected.full_digest)
     if expected is not None and not expected.matches(current):
         raise FileChangedError("File changed since it was scanned. Refresh and try again.")
     return current
@@ -223,6 +293,15 @@ def preflight_rename(operation: RenameOperation, reserved_targets: set[str] | No
     _validate_path_length(target)
     _ensure_same_directory(source, target)
     identity = (ensure_current_directory if operation.is_directory else ensure_current_regular_file)(source, operation.expected)
+    # A case-only rename can change a tag without changing any stat field.
+    # Check at both review and execution, including drafts in other folders.
+    if os.name == "nt" and operation.expected is not None:
+        try:
+            actual_name = source.resolve(strict=True).name
+        except OSError as exc:
+            raise FileOperationError(f"File is no longer available: {exc}") from exc
+        if actual_name != source.name:
+            raise FileChangedError("Name changed since it was scanned. Review the current name first.")
 
     source_key = path_key(source)
     target_key = path_key(target)
@@ -242,39 +321,76 @@ def preflight_rename(operation: RenameOperation, reserved_targets: set[str] | No
     raise TargetExistsError(f"A file named '{target.name}' already exists.")
 
 
-def safe_rename(operation: RenameOperation) -> Path:
-    """Rename one regular file without overwriting another file."""
+@contextmanager
+def _rename_handle(path: Path, identity: FileIdentity):
+    """Follow an entry across a Windows rename, even if exFAT moves its directory slot."""
+    if os.name != "nt":
+        yield None
+        return
+
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.restype = wintypes.HANDLE
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    # FILE_READ_ATTRIBUTES, share read/write/delete, OPEN_EXISTING.
+    # BACKUP_SEMANTICS permits directories. OPEN_REPARSE_POINT avoids following links.
+    handle = create(str(path), 0x80, 7, None, 3, 0x02000000 | 0x00200000, None)
+    if handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY)
+    except OSError:
+        kernel.CloseHandle(wintypes.HANDLE(handle))
+        raise
+    try:
+        before = os.fstat(fd)
+        if (before.st_dev, before.st_ino) != (identity.device_id, identity.inode):
+            raise FileChangedError("File changed since it was scanned. Refresh and try again.")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def safe_rename(operation: RenameOperation) -> FileIdentity:
+    """Rename without overwriting, returning the verified identity for rollback."""
     source = operation.source
     target = operation.target
     identity = preflight_rename(operation)
-
     if os.fspath(source) == os.fspath(target):
-        return target
-
-    source_key = path_key(source)
-    target_key = path_key(target)
-    case_only = source_key == target_key and source.name != target.name
+        return identity
 
     try:
-        if os.name == "nt":
-            if case_only:
-                _rename_case_only_windows(source, target)
+        with _rename_handle(source, identity) as fd:
+            if os.name == "nt":
+                if path_key(source) == path_key(target) and source.name != target.name:
+                    _rename_case_only_windows(source, target)
+                else:
+                    os.rename(source, target)
+            elif operation.is_directory:
+                _rename_directory_no_overwrite_posix(source, target)
             else:
-                os.rename(source, target)
-        elif operation.is_directory:
-            _rename_directory_no_overwrite_posix(source, target)
-        else:
-            _rename_no_overwrite_posix(source, target)
+                _rename_no_overwrite_posix(source, target)
+
+            try:
+                # Only the held source handle may supply a new ID. Never adopt the
+                # identity of a replacement found at the destination by path.
+                if fd is not None:
+                    identity = replace(identity, inode=os.fstat(fd).st_ino)
+                check = ensure_current_directory if operation.is_directory else ensure_current_regular_file
+                return check(target, identity)
+            except OSError as exc:
+                raise RenamePostcheckError(source, target, identity, exc) from exc
+    except FileOperationError:
+        raise
     except FileExistsError as exc:
         raise TargetExistsError(f"A file named '{target.name}' already exists.") from exc
     except OSError as exc:
         raise FileOperationError(f"Could not rename file: {exc}") from exc
-
-    try:
-        (ensure_current_directory if operation.is_directory else ensure_current_regular_file)(target, identity)
-    except FileOperationError as exc:
-        raise RenamePostcheckError(source, target, identity, exc) from exc
-    return target
 
 
 def execute_rename_plan(operations: list[RenameOperation]) -> None:
@@ -297,19 +413,19 @@ def execute_rename_plan(operations: list[RenameOperation]) -> None:
     completed: list[tuple[RenameOperation, FileIdentity]] = []
     try:
         for operation in operations:
-            identity = (ensure_current_directory if operation.is_directory else ensure_current_regular_file)(
-                operation.source, operation.expected
-            )
-            safe_rename(operation)
+            identity = safe_rename(operation)
             completed.append((operation, identity))
     except (FileOperationError, FilenameValidationError) as exc:
         if isinstance(exc, RenamePostcheckError):
             completed.append((operation, exc.identity))
         rollback_errors: list[str] = []
+        restored = PathMap[FileIdentity]()
         for done, identity in reversed(completed):
             rollback = RenameOperation(done.target, done.source, identity, done.is_directory)
             try:
-                safe_rename(rollback)
+                # On exFAT even the reverse move can allocate a new slot.
+                # Only trust the identity checked via the held rename handle.
+                restored[done.source] = safe_rename(rollback)
             except (FileOperationError, FilenameValidationError) as rollback_exc:
                 rollback_errors.append(f"Could not restore '{done.target}' to '{done.source}': {rollback_exc}")
         message = str(exc)
@@ -319,6 +435,7 @@ def execute_rename_plan(operations: list[RenameOperation]) -> None:
             message,
             failed_operation=operation,
             rollback_errors=rollback_errors,
+            restored=restored,
         ) from exc
 
 
@@ -391,8 +508,14 @@ def _rename_directory_no_overwrite_posix(source: Path, target: Path) -> None:
         raise OSError(error, os.strerror(error), os.fspath(target))
 
 def _temporary_sibling_path(source: Path) -> Path:
+    # Leave room for the terminating NUL even in deeply nested folders.
+    room = MAX_WINDOWS_LEGACY_PATH - _windows_length(source.with_name("x"))
+    if room < 1:
+        raise FilenameValidationError("No room for a temporary rename path.")
     for _ in range(100):
-        candidate = source.with_name(f".texplorer-rename-{uuid.uuid4().hex}.tmp")
+        token = uuid.uuid4().hex
+        name = f".texplorer-rename-{token}.tmp"
+        candidate = source.with_name(name if len(name) <= room else token[:room])
         if not candidate.exists():
             _validate_path_length(candidate)
             return candidate
@@ -439,13 +562,17 @@ def _ensure_same_directory(source: Path, target: Path) -> None:
         raise FileOperationError("Rename target must stay in the same directory.")
 
 
+def _windows_length(path: Path) -> int:
+    return len(os.path.abspath(path).encode("utf-16-le", "surrogatepass")) // 2
+
+
 def _validate_path_length(path: Path) -> None:
     if os.name != "nt":
         return
-    absolute = os.path.abspath(os.fspath(path))
-    if len(absolute) >= MAX_WINDOWS_LEGACY_PATH:
+    length = _windows_length(path)
+    if length >= MAX_WINDOWS_LEGACY_PATH:
         raise FilenameValidationError(
-            f"Path is too long for Windows shell operations ({len(absolute)} characters)."
+            f"Path is too long for Windows shell operations ({length} characters)."
         )
 
 

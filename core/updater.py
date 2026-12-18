@@ -11,13 +11,14 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 logger = logging.getLogger(__name__)
 
@@ -200,13 +201,56 @@ def verify_staged_update(path: Path, update: Update) -> None:
         raise UpdateError("Update checksum mismatch. Download the update again.")
 
 
+class PartialDownload:
+    """Let cancellation release the partial file even during a blocked HTTP read."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._file: BinaryIO | None = None
+        self.cancelled = threading.Event()
+
+    def open(self, directory: Path) -> BinaryIO:
+        with self._lock:
+            if self.cancelled.is_set():
+                raise UpdateError("Download cancelled.")
+            self._file = tempfile.NamedTemporaryFile(
+                prefix="TagExplorer-", suffix=".part", dir=directory, delete=False,
+            )
+            return self._file
+
+    def write(self, chunk: bytes) -> None:
+        # Hold the lock for local writes only. A network read must never
+        # prevent cancel() from closing the file before the worker exits.
+        with self._lock:
+            if self.cancelled.is_set() or self._file is None:
+                raise UpdateError("Download cancelled.")
+            self._file.write(chunk)
+
+    def cancel(self) -> None:
+        with self._lock:
+            self.cancelled.set()
+            if self._file is None or self._file.closed:
+                return
+            path = Path(self._file.name)
+            try:
+                self._file.close()
+                path.unlink(missing_ok=True)
+                path.parent.rmdir()
+            except OSError:
+                # The download's finally block retries when the read returns.
+                logger.debug("Could not immediately discard partial update", exc_info=True)
+
+
 def download_update(
     update: Update,
     progress_callback: Callable[[int], None] | None = None,
+    *,
+    partial: PartialDownload | None = None,
 ) -> Path:
     """Download, validate, healthcheck, and stage a new TagExplorer executable."""
     request = urllib.request.Request(update.url, headers={"User-Agent": USER_AGENT})
-    target_dir = update_target_dir()
+    partial = partial or PartialDownload()
+    target_dir: Path | None = None
     temp_download_path: Path | None = None
 
     try:
@@ -217,14 +261,9 @@ def download_update(
             downloaded_size = 0
             digest = hashlib.sha256()
 
-            fd, temp_name = tempfile.mkstemp(
-                prefix="TagExplorer-",
-                suffix=".part",
-                dir=target_dir,
-            )
-            temp_download_path = Path(temp_name)
-
-            with os.fdopen(fd, "wb") as file_obj:
+            target_dir = update_target_dir()
+            with partial.open(target_dir) as file_obj:
+                temp_download_path = Path(file_obj.name)
                 while True:
                     chunk = response.read(65536)
                     if not chunk:
@@ -233,7 +272,7 @@ def download_update(
                     if downloaded_size > update.size:
                         raise UpdateError("Update size does not match the release.")
                     digest.update(chunk)
-                    file_obj.write(chunk)
+                    partial.write(chunk)
                     if progress_callback is not None:
                         progress_callback(min(98, downloaded_size * 100 // update.size))
 
@@ -265,7 +304,8 @@ def download_update(
             except OSError:
                 logger.debug("Could not remove temporary update file", exc_info=True)
         try:
-            target_dir.rmdir()  # Only succeeds when staging left the directory empty.
+            if target_dir is not None:
+                target_dir.rmdir()  # Only succeeds when staging left the directory empty.
         except OSError:
             pass
 

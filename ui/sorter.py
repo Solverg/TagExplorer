@@ -8,7 +8,7 @@ from PyQt6.QtWidgets import (
     QApplication, QDialog, QLabel, QMessageBox, QPushButton, QSizePolicy, QToolBar, QStyle,
 )
 
-from core.file_ops import BatchRenameError, FileOperationError, FilenameValidationError, execute_rename_plan
+from core.file_ops import BatchRenameError, FileOperationError, FilenameValidationError, PathMap, execute_rename_plan
 from core.sorter import Selection, TagDraft
 from core.tags import TagValidationError, sort_tags
 from ui.file_actions import snapshot_selection
@@ -142,7 +142,9 @@ class Sorter(QObject):
         breadcrumb = "   ›   ".join(w.current_folder.parts[-3:])
         self.location.setText(self.location.fontMetrics().elidedText(breadcrumb, Qt.TextElideMode.ElideLeft, 400))
         self.location.setToolTip(str(w.current_folder))
-        pending = {path: " + ".join(sort_tags(item.added)) for path, item in self.draft.files.items()}
+        pending = PathMap[str]()
+        for path, item in self.draft.files.items():
+            pending[path] = " + ".join(sort_tags(item.added))
         for view in self._views:
             view.model().pending_tags = pending
             view.viewport().update()
@@ -310,8 +312,9 @@ class Sorter(QObject):
         if accepted:
             try:
                 execute_rename_plan(operations)
-                self.draft.forget({op.source for op in operations})
+                self.draft.forget(op.source for op in operations)
             except BatchRenameError as exc:
+                self.draft.restore_identities(exc.restored)
                 message = translate_detail(exc)
                 if exc.rollback_errors:
                     message += "\n" + tr("Rollback warnings:") + "\n" + "\n".join(

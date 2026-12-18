@@ -16,12 +16,12 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from core.file_ops import FileIdentity
+from core.file_ops import FileIdentity, coarse_timestamp
 from core.tags import normalize_tags
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 BUSY_TIMEOUT_MS = 5000
 THUMBNAIL_CACHE_MAX_BYTES = 5 * 1024 * 1024 * 1024
 THUMBNAIL_CACHE_MAX_ROWS = 500_000
@@ -229,6 +229,10 @@ class FileCache:
             except sqlite_engine.DatabaseError as exc:
                 last_error = exc
                 self._close_quietly(locals().get("conn"))
+                if self._is_locked_database_error(exc):
+                    # A lock is not a failed key check. Don't probe another cipher
+                    # format and mistake the resulting error for corruption.
+                    raise CacheDatabaseError("Cache database is locked by another TagExplorer process.") from exc
 
         if recover and last_error is not None and self._is_recoverable_database_error(last_error):
             self._recover_database(last_error)
@@ -324,15 +328,12 @@ class FileCache:
             pass
 
     def _replace_database_with_migrated(self, new_path: Path) -> None:
-        self._delete_sidecars(self.db_path)
-        self.db_path.unlink()
+        # Closing the last connection checkpoints WAL. Never discard a live
+        # journal or unlink the only working database before the atomic swap.
+        if any(Path(str(self.db_path) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
+            raise OSError("Cache database is still in use.")
         new_path.replace(self.db_path)
-        self._delete_sidecars(new_path)
         _restrict_path_permissions(self.db_path, is_dir=False)
-
-    def _delete_sidecars(self, path: Path) -> None:
-        self._delete_if_exists(Path(str(path) + "-wal"))
-        self._delete_if_exists(Path(str(path) + "-shm"))
 
     @staticmethod
     def _delete_if_exists(path: Path) -> None:
@@ -442,6 +443,7 @@ class FileCache:
             self._migrate_schema(conn)
         except sqlite_engine.OperationalError as exc:
             if self._is_locked_database_error(exc):
+                self.close()
                 raise CacheDatabaseError(
                     "Cache database is locked by another TagExplorer process."
                 ) from exc
@@ -462,6 +464,9 @@ class FileCache:
             raise
 
     def _migrate_schema(self, conn: sqlite_engine.Connection) -> None:
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version == SCHEMA_VERSION:
+            return  # Opening a current cache must not require a write lock.
         conn.execute("BEGIN")
         try:
             self._ensure_files_table(conn)
@@ -481,6 +486,16 @@ class FileCache:
             """)
             self._migrate_inline_thumbnails(conn)
             self._delete_orphan_thumbnails(conn)
+            if version < 4:
+                # Older clients encoded transparent artwork as opaque JPEGs.
+                conn.execute("""
+                    DELETE FROM thumbnails
+                    WHERE path IN (
+                        SELECT path FROM files WHERE file_type = 'image'
+                        AND (filename LIKE '%.png' OR filename LIKE '%.gif'
+                             OR filename LIKE '%.bmp' OR filename LIKE '%.webp')
+                    ) AND substr(thumbnail, 1, 2) = x'FFD8'
+                """)
             conn.execute("CREATE INDEX IF NOT EXISTS idx_files_folder ON files(folder)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_files_file_type ON files(file_type)")
             conn.execute(
@@ -696,11 +711,15 @@ class FileCache:
         conn = self._conn()
         try:
             cursor = conn.execute(
-                "SELECT thumbnail, last_accessed FROM thumbnails WHERE path = ?",
+                "SELECT thumbnail, bytes, last_accessed FROM thumbnails WHERE path = ?",
                 (path,),
             )
             row = cursor.fetchone()
             if row is not None:
+                if not isinstance(row["thumbnail"], bytes) or len(row["thumbnail"]) != row["bytes"]:
+                    # Treat a damaged entry as a miss. The next successful decode
+                    # will replace it using the normal file identity check.
+                    return None
                 now = time.time()
                 last_accessed = float(row["last_accessed"] or 0)
                 if now - last_accessed > THUMBNAIL_ACCESS_TOUCH_INTERVAL_SECONDS:
@@ -817,8 +836,13 @@ class FileCache:
             )
 
         try:
-            if refresh_thumbnails:
-                conn.executemany("DELETE FROM thumbnails WHERE path = ?", ((row[0],) for row in data))
+            # A same-size rewrite on FAT/exFAT can preserve every metadata field.
+            # Retire only ambiguous media thumbnails on rescan, without reading media.
+            invalidate = [(row[0],) for row in data if refresh_thumbnails or (
+                row[5] in ("image", "video") and coarse_timestamp(row[7])
+            )]
+            if invalidate:
+                conn.executemany("DELETE FROM thumbnails WHERE path = ?", invalidate)
             conn.executemany(
                 """
                 INSERT INTO files(

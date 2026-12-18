@@ -69,20 +69,69 @@ def split_filename(path: Path, *, is_directory: bool = False) -> tuple[str, str]
     return path.stem, suffix
 
 
+def _strip_tags(name: str) -> str:
+    """Remove the same nonempty tags parse_tags recognises, keeping literal text."""
+    # Only a matched outer pair makes a tag nested. An unmatched '[' in
+    # "report [draft [ok].txt" is literal text, so [ok] remains removable.
+    stack = []
+    paired = set()
+    for index, char in enumerate(name):
+        if char == "[":
+            stack.append(index)
+        elif char == "]" and stack:
+            paired.add(stack.pop())
+
+    blocks = []
+    cursor = depth = 0
+    for match in TAG_PATTERN.finditer(name):
+        # Moving an inner tag out of "[chapter [old] final]" would turn
+        # the surrounding literal text into a new tag. Keep it in place.
+        for index in range(cursor, match.start()):
+            if index in paired:
+                depth += 1
+            elif name[index] == "]" and depth:
+                depth -= 1
+        cursor = match.end()
+        if depth or not match[1].strip():
+            continue
+        if blocks and not name[blocks[-1][1]:match.start()].strip():
+            blocks[-1] = (blocks[-1][0], match.end())
+        else:
+            blocks.append((match.start(), match.end()))
+
+    # Remove only the separator inserted by build_tagged_filename. The stem
+    # itself may begin with spaces or end with spaces before the extension.
+    parts = []
+    cursor = 0
+    for start, end in blocks:
+        if start == 0 and name.startswith(" ", end):
+            end += 1
+        elif start > cursor and name[start-1] == " " and (
+            end == len(name) or name[end] in " ."
+        ):
+            start -= 1
+        parts.append(name[cursor:start])
+        cursor = end
+    return "".join(parts) + name[cursor:]
+
+
 def build_tagged_filename(path: Path, tags: Iterable[object], tags_at_start: bool, *, is_directory: bool = False) -> str:
     """Build a filename by replacing existing bracket tags with updated tags."""
     normalized_tags = sort_tags(tags)
     validate_tags(normalized_tags)
 
     # Strip tags before finding the extension, so a dot in a tag is never a separator.
-    untagged = TAG_PATTERN.sub("", path.name)
-    name = untagged.strip()
-    suffix = "" if is_directory else Path(name).suffix
-    if not is_directory and untagged == path.suffix:
-        # A tag-only stem like "[work].txt" still has an extension.
+    untagged = _strip_tags(path.name)
+    retained = set(parse_tags(untagged))
+    if not retained.issubset(normalized_tags):
+        raise TagValidationError("Cannot remove a nested tag safely. Rename the item first.")
+    name = untagged
+    suffix = split_filename(Path(name), is_directory=is_directory)[1]
+    if not is_directory and name == path.suffix and path.stem.endswith("]"):
+        # "[a] [b].txt" has an extension, but "[a] .env" is a tagged dotfile.
         suffix = path.suffix
-    stem = name.removesuffix(suffix).strip() or "untitled"
-    tag_text = "".join(f"[{tag}]" for tag in normalized_tags)
+    stem = name.removesuffix(suffix) or "untitled"
+    tag_text = "".join(f"[{tag}]" for tag in normalized_tags if tag not in retained)
     if not tag_text:
         return f"{stem}{suffix}"
     if tags_at_start:

@@ -70,7 +70,7 @@ header { min-height: 62px; padding: 8px 13px; gap: 5px; }
 .brand img { width: 38px; height: 38px; }
 .search, #crumbs { border-radius: 12px; background: rgba(var(--gk-ink-rgb),.12); border: 1px solid var(--faint); height: 36px; padding: 0 11px; margin: 0 4px; }
 #crumbs { flex: 1; gap: 1px; padding: 0 7px; overflow: hidden; }
-#crumbs button { overflow: hidden; flex-shrink: 1; display: block; text-overflow: ellipsis; padding: 0 7px; min-height: 26px; }
+#crumbs button { overflow: hidden; flex-shrink: 1; display: block; text-overflow: ellipsis; white-space: pre; padding: 0 7px; min-height: 26px; }
 #crumbs button:last-child { font-weight: 600; color: var(--gk-text); flex-shrink: 0; max-width: 60%; }
 #crumbs button:only-child { max-width: 100%; }
 #crumbs svg { width: 14px; color: var(--sub); }
@@ -89,7 +89,7 @@ header { min-height: 62px; padding: 8px 13px; gap: 5px; }
 #folders { border-top: 1px solid var(--faint); margin-top: 12px; }
 #folders button svg { color: #75c9ff !important; }
 [data-gk-theme=light] #folders button svg { color: #336fa7 !important; }
-.ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: pre; }
 main { container-type: inline-size; }
 .toolbar, footer { flex: none; padding: 14px 16px; gap: 8px; }
 .toolbar { border-bottom: 1px solid var(--faint); }
@@ -177,14 +177,17 @@ dd { text-align: right; margin: 0; overflow-wrap: anywhere; user-select: text; }
 .gk-input { width: 100%; }
 .actions { justify-content: end; margin-top: 18px; }
 .actions:empty { display: none; }
-#body > p { white-space: pre-line; }
+/* Spaces are significant in paths, including the names shown for confirmation. */
+#body > p, .review label > div, #details h3, #details dd, #details .pending {
+  white-space: break-spaces; overflow-wrap: anywhere; min-width: 0;
+}
 #body > .line .gk-button { flex-shrink: 0; }
 .review label { display: flex; gap: 10px; border-bottom: 1px solid var(--faint); padding-block: 12px; }
 .review small { display: block; color: var(--sub); margin-bottom: 4px; }
 input[type=checkbox] { accent-color: var(--accent); }
 #dialog.viewer { width: 96vw; max-width: 96vw; }
 .viewer img { width: 100%; height: 75vh; object-fit: contain; }
-#dialogTitle { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#dialogTitle { overflow: hidden; text-overflow: ellipsis; white-space: pre; }
 #update { background-color: var(--selected); color: var(--gk-text); flex-shrink: 0; }
 .update-version { justify-content: space-between; border-top: 1px solid var(--faint); padding-top: 14px; }
 .update-version .gk-button { margin-left: auto; }

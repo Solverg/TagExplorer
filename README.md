@@ -195,6 +195,11 @@ health check, it starts the installed application and removes the portable
 executable. Installation requests administrator approval and defaults to
 `%ProgramFiles%\TagExplorer`.
 
+After the bridge exits, Windows PowerShell runs its embedded cleanup script
+without a profile. It checks the staged file's name and SHA-256 before deleting
+`TagExplorer_new.exe`. If PowerShell is unavailable or blocked by local policy,
+the staged file may remain. Installation and rollback are independent of cleanup.
+
 The already-released 1.2.0 updater must be able to write beside its portable
 EXE to stage `TagExplorer_new.exe`; it cannot be fixed retroactively. If that
 directory is read-only, run `TagExplorer-Setup.exe` manually and remove the
@@ -309,7 +314,10 @@ and warns that the cache is unencrypted.
 On upgrade, legacy recursive JSON caches are imported into the current cache
 without overwriting existing records. Successfully imported JSON files are
 removed; unreadable files are retained and reported. The cache database schema
-is upgraded in place, preserving records and thumbnails. If SQLCipher becomes
+is upgraded in place. Schema version 4 expires old JPEG thumbnails for PNG,
+GIF, BMP and WebP files so transparent artwork can be regenerated. Other
+thumbnails and file records are retained. If the cache is busy during startup,
+press F5 after the other writer finishes to retry. If SQLCipher becomes
 available after a plaintext fallback was used, that database is exported to an
 encrypted database before use. If SQLCipher is unavailable for an existing
 encrypted database, the app retains the database and reports the problem.
@@ -325,7 +333,8 @@ the project license/third-party notices as bundled data.
 
 ## Tag Syntax
 
-TagExplorer parses square-bracket tags in filenames.
+TagExplorer parses square-bracket tags in filenames. Brackets containing
+only whitespace, such as `[ ]`, remain part of the name when tags change.
 
 Supported forms:
 

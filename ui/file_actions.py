@@ -10,7 +10,9 @@ import subprocess
 
 from PyQt6.QtWidgets import QMessageBox, QWidget
 
-from core.file_ops import FileIdentity, FileOperationError, ensure_current_directory, ensure_current_regular_file
+from core.file_ops import (
+    FileIdentity, FileOperationError, PathMap, ensure_current_directory, ensure_current_regular_file, snapshot_content,
+)
 from core.tags import normalize_tags
 from core.media_safety import (
     EXPLORER_SELECT_TIMEOUT_SECONDS,
@@ -21,9 +23,10 @@ from core.media_safety import (
 
 def snapshot_selection(
     paths: list[Path], records: dict[str, dict], is_directory: bool,
-) -> dict[Path, tuple[FileIdentity, list[str]]]:
+    *, for_delete: bool = False,
+) -> PathMap[tuple[FileIdentity, list[str]]]:
     """Capture the selected objects before a dialog can run another scan."""
-    snapshot: dict[Path, tuple[FileIdentity, list[str]]] = {}
+    snapshot = PathMap[tuple[FileIdentity, list[str]]]()
     check = ensure_current_directory if is_directory else ensure_current_regular_file
     for path in paths:
         record = records.get(str(path))
@@ -34,7 +37,10 @@ def snapshot_selection(
             raise FileOperationError(f"Selection cannot be verified: {path}. Refresh and try again.")
         # A repeated tag on one item contributes only once to the batch count.
         tags = normalize_tags(record.get("tags", []))
-        snapshot[path] = (check(path, expected), list(dict.fromkeys(tags)))
+        current = check(path, expected)
+        if not is_directory:
+            current = snapshot_content(path, current, full=for_delete)
+        snapshot[path] = (current, list(dict.fromkeys(tags)))
     return snapshot
 
 

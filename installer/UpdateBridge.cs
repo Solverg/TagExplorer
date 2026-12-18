@@ -11,7 +11,7 @@ using System.Windows.Forms;
 internal static class UpdateBridge
 {
     private const string SetupResource = "TagExplorer-Setup.exe";
-    private const string CleanerResource = "BridgeCleaner.exe";
+    private const string CleanerResource = "BridgeCleaner.ps1";
 
     [STAThread]
     private static int Main(string[] args)
@@ -160,14 +160,23 @@ internal static class UpdateBridge
         if (!String.Equals(Path.GetFileName(stagedPath), "TagExplorer_new.exe", StringComparison.OrdinalIgnoreCase)) return;
         try
         {
-            string dir = Path.Combine(Path.GetTempPath(), "TagExplorer-cleanup-" + Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(dir);
-            string helper = Path.Combine(dir, "BridgeCleaner.exe");
-            ExtractResource(CleanerResource, helper);
-            string hash = BitConverter.ToString(HashFile(stagedPath)).Replace("-", "");
-            Process.Start(new ProcessStartInfo(helper, Process.GetCurrentProcess().Id + " \"" + stagedPath + "\" " + hash) {
-                UseShellExecute = false, CreateNoWindow = true
-            });
+            // Use the system host so the cleanup process leaves no executable
+            // of its own. Paths are data, never part of the script or command line.
+            string host = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
+            var start = new ProcessStartInfo(host, "-NoLogo -NoProfile -NonInteractive -Command -") {
+                UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true,
+                WorkingDirectory = Environment.SystemDirectory
+            };
+            start.EnvironmentVariables["TAGEXPLORER_CLEANUP_PID"] = Process.GetCurrentProcess().Id.ToString();
+            start.EnvironmentVariables["TAGEXPLORER_CLEANUP_PATH"] = stagedPath;
+            start.EnvironmentVariables["TAGEXPLORER_CLEANUP_SHA256"] = BitConverter.ToString(HashFile(stagedPath)).Replace("-", "");
+            using (var script = new StreamReader(Assembly.GetExecutingAssembly().GetManifestResourceStream(CleanerResource)))
+            using (Process cleanup = Process.Start(start))
+            using (var input = cleanup.StandardInput)
+            {
+                input.WriteLine(script.ReadToEnd());
+                input.WriteLine();
+            }
         }
         catch (Exception) { /* A temporary staged update may remain; never remove another file. */ }
     }

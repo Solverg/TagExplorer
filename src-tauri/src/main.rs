@@ -8,8 +8,8 @@ use std::{
     path::PathBuf,
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex,
     },
 };
 use tauri::Manager;
@@ -33,6 +33,10 @@ enum Request {
         folders: bool,
         recursive: bool,
         refresh: bool,
+    },
+    FinishScan {
+        scan_id: u64,
+        accept: bool,
     },
     Preview {
         revision: u64,
@@ -58,9 +62,13 @@ enum Request {
         ids: Vec<usize>,
         tag: String,
     },
-    Delete {
+    PrepareDelete {
         revision: u64,
         ids: Vec<usize>,
+    },
+    Delete {
+        revision: u64,
+        delete_id: u64,
     },
     Shell {
         revision: u64,
@@ -121,6 +129,7 @@ struct Engine {
     child: Child,
     input: Option<ChildStdin>,
     output: BufReader<ChildStdout>,
+    staged: Option<(u64, Index)>,
 }
 
 impl Engine {
@@ -131,10 +140,26 @@ impl Engine {
             .spawn()
             .map_err(|e| e.to_string())?;
         Ok(Self {
+            staged: None,
             input: child.stdin.take(),
             output: BufReader::new(child.stdout.take().unwrap()),
             child,
         })
+    }
+
+    fn finish_scan(&mut self, id: u64, accept: bool) -> Result<Option<Index>, String> {
+        if self.staged.as_ref().map(|(scan_id, _)| *scan_id) != Some(id) {
+            return Err("Selection expired".into());
+        }
+        self.call(
+            &Request::FinishScan {
+                scan_id: id,
+                accept,
+            },
+            || false,
+        )?;
+        let (_, index) = self.staged.take().unwrap();
+        Ok(accept.then_some(index))
     }
 
     fn call(&mut self, request: &Request, cancelled: impl Fn() -> bool) -> Result<Value, String> {
@@ -175,11 +200,37 @@ struct Desktop {
     index: Mutex<Index>,
     cancelled_through: AtomicU64,
     dirty: AtomicBool,
-    writing: AtomicBool,
+    writes: Arc<AtomicUsize>,
     russian: AtomicBool,
 }
 
+// The guard travels with the blocking job, even if its WebView future is dropped.
+struct PendingWrite(Arc<AtomicUsize>);
+
+impl Drop for PendingWrite {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 impl Desktop {
+    fn reserve_write(&self, request: &Request) -> Option<PendingWrite> {
+        match request {
+            Request::Commit { .. }
+            | Request::Draft { .. }
+            | Request::Delete { .. }
+            | Request::InstallUpdate { .. } => {
+                self.writes.fetch_add(1, Ordering::AcqRel);
+                Some(PendingWrite(Arc::clone(&self.writes)))
+            }
+            _ => None,
+        }
+    }
+
+    fn writing(&self) -> bool {
+        self.writes.load(Ordering::Acquire) != 0
+    }
+
     // IDs are assigned before entering the worker queue. A late cancel for an
     // older scan must neither reset a newer cancellation nor stop a later scan.
     fn cancel_scan(&self, id: u64) {
@@ -220,12 +271,21 @@ struct Query {
     descending: bool,
 }
 
+fn search_key(value: &str) -> String {
+    // A substring can end at a sigma that is non-final in the full filename.
+    value
+        .chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| if c == 'ς' { 'σ' } else { c })
+        .collect()
+}
+
 impl Index {
     fn search(&self, query: Query) -> Result<Vec<usize>, String> {
         if self.revision != query.revision {
             return Err("Selection expired".into());
         }
-        let text = query.text.trim().to_lowercase();
+        let text = search_key(query.text.trim());
         let mut matches: Vec<_> = self
             .entries
             .iter()
@@ -282,7 +342,10 @@ fn cancel_scan(state: tauri::State<'_, Desktop>, scan_id: u64) {
 
 #[tauri::command]
 async fn request(app: tauri::AppHandle, request: Request) -> Result<Value, String> {
+    // Protect the entire wait for a worker and the engine, not just the IPC call.
+    let write = app.state::<Desktop>().reserve_write(&request);
     tauri::async_runtime::spawn_blocking(move || {
+        let _write = write;
         let state = app.state::<Desktop>();
         let mut slot = state.engine.lock().unwrap();
         if state.cancelled(&request) {
@@ -291,18 +354,17 @@ async fn request(app: tauri::AppHandle, request: Request) -> Result<Value, Strin
         if slot.is_none() {
             *slot = Some(Engine::start()?);
         }
-        let writing = matches!(
-            request,
-            Request::Commit { .. }
-                | Request::Draft { .. }
-                | Request::Delete { .. }
-                | Request::InstallUpdate { .. }
-        );
-        state.writing.store(writing, Ordering::Release);
-        let result = slot
-            .as_mut()
-            .unwrap()
-            .call(&request, || state.cancelled(&request));
+        let engine = slot.as_mut().unwrap();
+        if let Request::FinishScan { scan_id, accept } = &request {
+            if let Some(index) = engine.finish_scan(*scan_id, *accept)? {
+                *state.index.lock().unwrap() = index;
+            }
+            return Ok(Value::Null);
+        }
+        if matches!(request, Request::Startup | Request::Scan { .. }) {
+            engine.staged = None;
+        }
+        let result = engine.call(&request, || state.cancelled(&request));
         if let Ok(data) = &result {
             if let Some(files) = data["files"].as_array() {
                 state.dirty.store(!files.is_empty(), Ordering::Release);
@@ -315,7 +377,6 @@ async fn request(app: tauri::AppHandle, request: Request) -> Result<Value, Strin
                     .store(data["language"] == "ru", Ordering::Relaxed);
             }
         }
-        state.writing.store(false, Ordering::Release);
         let mut data = result?;
         if matches!(request, Request::Startup) && state.smoke {
             data["smoke"] = Value::Bool(true);
@@ -326,21 +387,26 @@ async fn request(app: tauri::AppHandle, request: Request) -> Result<Value, Strin
             return Ok(data);
         }
         if matches!(request, Request::Commit { .. } | Request::Delete { .. }) {
+            engine.staged = None;
             *state.index.lock().unwrap() = Index {
                 revision: data["revision"].as_u64().ok_or("Invalid revision")?,
                 entries: Vec::new(),
             };
-        } else if matches!(request, Request::Scan { .. }) && !data.is_null() {
+        } else if let Request::Scan { scan_id, .. } = request {
+            if data.is_null() || data["unavailable"] == true {
+                return Ok(data);
+            }
             let mut entries = Vec::new();
             for row in data["rows"].as_array().ok_or("Invalid scan")? {
                 let mut entry = Entry::deserialize(row).map_err(|e| e.to_string())?;
-                entry.name = entry.name.to_lowercase();
+                entry.name = search_key(&entry.name);
                 entries.push(entry);
             }
-            *state.index.lock().unwrap() = Index {
+            let index = Index {
                 revision: data["revision"].as_u64().ok_or("Invalid revision")?,
                 entries,
             };
+            engine.staged = Some((scan_id, index));
         }
         Ok(data)
     })
@@ -386,7 +452,7 @@ fn main() {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let state = window.state::<Desktop>();
                 let ru = state.russian.load(Ordering::Relaxed);
-                if state.writing.load(Ordering::Acquire) {
+                if state.writing() {
                     api.prevent_close();
                     return;
                 }
@@ -422,6 +488,51 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_writes_guard_close_until_the_last_job_exits() {
+        let desktop = Desktop::default();
+        let preview = desktop.engine.lock().unwrap();
+        assert!(desktop.reserve_write(&Request::Startup).is_none());
+        assert!(!desktop.writing());
+        let draft = Request::Draft {
+            revision: 1,
+            op: "add".into(),
+            ids: vec![0],
+            tag: "alpha".into(),
+        };
+        let first = desktop.reserve_write(&draft).unwrap();
+        let second = desktop.reserve_write(&draft).unwrap();
+        assert!(desktop.writing());
+        drop(preview);
+        drop(first);
+        assert!(desktop.writing());
+        drop(second);
+        assert!(!desktop.writing());
+    }
+
+    #[test]
+    fn search_finds_greek_prefix_with_either_form_of_sigma() {
+        let index = Index {
+            revision: 1,
+            entries: vec![Entry {
+                id: 7,
+                name: search_key("ΟΣΑ.txt"),
+                kind: "document".into(),
+                tags: vec![],
+                size: 0,
+                modified: 0.,
+            }],
+        };
+        for text in ["ΟΣ", "ος", "οσ", "ΟΣΑ"] {
+            let query = Query {
+                revision: 1,
+                text: text.into(),
+                ..Default::default()
+            };
+            assert_eq!(index.search(query).unwrap(), [7]);
+        }
+    }
 
     #[test]
     fn cancel_survives_the_worker_queue_and_only_affects_issued_scans() {

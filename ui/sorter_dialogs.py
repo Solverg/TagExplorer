@@ -194,7 +194,7 @@ class ReviewDialog(QDialog):
         if QMessageBox.question(self, tr("Discard draft"), tr("Discard all pending tags?"),
                                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                                 QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
-            self.draft.forget(set(self.paths))
+            self.draft.forget(self.paths)
             self.reject()
 
     def accept(self):

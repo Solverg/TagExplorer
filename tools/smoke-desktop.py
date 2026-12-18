@@ -16,10 +16,11 @@ def main():
         profile.mkdir()
         shutil.copyfile(ROOT / "web/vendor/glasskit/mountain-lake.webp", profile / "Тест [Фото].webp")
         shutil.copyfile(ROOT / "app-icon.png", profile / "Значок.png")
+        (profile / "range.txt").write_text("selection", encoding="utf-8")
         env = dict(os.environ, USERPROFILE=str(profile), APPDATA=str(profile / "AppData/Roaming"),
                    LOCALAPPDATA=str(profile / "AppData/Local"), WEBVIEW2_USER_DATA_FOLDER=str(Path(tmp) / "wv2"))
         subprocess.run([str(executable), "--ui-smoke"], env=env, check=True, cwd=executable.parent, timeout=120)
-        print("WebView2, GlassKit, native search, thumbnails, sorter preview and Ctrl+Z passed.")
+        print("WebView2, GlassKit, search, thumbnails, grouped selection, sorter, quick undo, tag editor and viewer passed.")
 
 
 if __name__ == "__main__":

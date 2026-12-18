@@ -21,6 +21,16 @@ class DataIntegrityTest(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
+    def test_rollback_uses_verified_identity_after_directory_slot_changes(self):
+        first = RenameOperation(Path("old"), Path("new"))
+        second = RenameOperation(Path("a"), Path("b"))
+        before, after = FileIdentity(inode=10), FileIdentity(inode=20)
+        with patch("core.file_ops.preflight_rename", return_value=before), \
+             patch("core.file_ops.safe_rename", side_effect=[after, file_ops.FileOperationError("failed"), before]) as move:
+            with self.assertRaises(BatchRenameError):
+                file_ops.execute_rename_plan([first, second])
+        self.assertEqual(move.call_args.args[0].expected, after)
+
     def test_rollback_refuses_replacement_and_reports_both_paths(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

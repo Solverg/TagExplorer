@@ -9,16 +9,17 @@ const modal = createGlassModal($("dialog"), {dismissOnBackdrop:true});
 const menu = $("menu");
 const prefs = {theme:"dark", language:"en", front:false};
 let scan = {revision:0, rows:[], tags:[], children:[], icons:{}, crumbs:[]};
-let pending = {tags:[], files:[]}, changes = new Map();
+let pending = {tags:[], files:[]}, changes = new Map(), staleDrafts = new Set();
 let folders = false, recursive = false, tiles = false, sorter = false, all = false, showFilters = false;
 let sort = "name", descending = false, busy = false, anchor, focused, searchId = 0;
 // Use the page's start time so a reload cannot reuse an earlier scan's ID.
 let scanSerial = Math.trunc(performance.timeOrigin * 1000);
+let cancelRequested = false;
 let dialogVersion = 0, reviewing = false, writing = false;
 let results = [], selection = new Set(), history = [], position = -1;
 const include = new Set(), exclude = new Set(), types = new Set(), folded = new Set();
 let noticeTimer, warnings = [], mediaId = 0;
-const symbols = {heart:"♥", star:"★", circle:"●", diamond:"◆", square:"■", triangle:"▲", plus:"+", check:"✓"};
+const symbols = {heart:"♥", star:"★", circle:"○", diamond:"◆", square:"■", triangle:"▲", plus:"+", check:"✓"};
 const typeNames = {
   image:["Images","Изображения"], video:["Video","Видео"], audio:["Audio","Аудио"],
   document:["Documents","Документы"], other:["Other","Другое"], folder:["Folder","Папка"],
@@ -94,7 +95,18 @@ function popup(x, y, controls) {
 menu.onclick = () => menu.hidden = true;
 document.addEventListener("pointerdown", e => { if (!menu.contains(e.target)) menu.hidden = true; });
 $("close").onclick = () => modal.close();
-$("dialog").onclose = () => { menu.hidden = true; document.body.append(menu); $("body").replaceChildren(); };
+// Once a write has been submitted, block native Esc and backdrop dismissal
+// as well as the explicit buttons. The worker cannot interrupt a rename.
+$("dialog").addEventListener("cancel", e => { if (writing) e.preventDefault(); });
+$("dialog").addEventListener("click", e => { if (writing) e.stopImmediatePropagation(); }, true);
+$("dialog").onclose = () => {
+  if ($("dialog").open) return; // A new dialog opened before the close event arrived.
+  menu.hidden = true;
+  document.body.append(menu);
+  viewerRows = [];
+  viewerRow = undefined;
+  $("body").replaceChildren();
+};
 $("notice").onclick = () => $("notice").hidden = true;
 
 function appearance() {
@@ -114,9 +126,11 @@ async function save() {
   appearance();
   const result = await request("settings", {theme:prefs.theme, language:prefs.language, front:prefs.front});
   setPending(result);
+  if (result.settings_warning) notice(result.settings_warning);
   navigation();
   filters();
   layout();
+  status();
 }
 $("theme").onclick = () => {
   prefs.theme = prefs.theme === "dark" ? "light" : "dark";
@@ -272,6 +286,27 @@ async function showUpdates(back, release) {
   }
 }
 
+function relocateFolders(moves) {
+  if (!moves?.length) return;
+  // Only successful, checked folder renames are returned by the worker.
+  // Walk path components so a rename of "Art" never rewrites "Artwork".
+  const targets = new Map(moves.map(({source,target})=>[source,target]));
+  function moved(path) {
+    for (let end=path.length; end>0; end=path.lastIndexOf("\\",end-1)) {
+      const target=targets.get(path.slice(0,end));
+      if (target) return target+path.slice(end);
+    }
+    return path;
+  }
+  history=history.map(moved);
+  for (const [path,page] of [...pages]) {
+    const target=moved(path);
+    if (target!==path) {
+      pages.delete(path);
+      pages.set(target,page);
+    }
+  }
+}
 function navigation() {
   $("back").disabled = position <= 0 || busy;
   $("forward").disabled = position >= history.length-1 || busy;
@@ -316,20 +351,40 @@ async function navigate(path, options = {}) {
   if (!path || busy || writing) return;
   const nextFolders = options.folders ?? folders;
   const nextRecursive = options.recursive ?? recursive;
-  const reset = scan.path !== path || nextFolders !== folders;
   busy = true;
+  cancelRequested = false;
   menu.hidden = true;
   const scan_id = ++scanSerial;
-  ++searchId;
-  ++mediaId;
+  // The old index stays live until finish_scan. Let its filters settle even
+  // if this scan is cancelled. An accepted scan starts its own search below.
   closeRing();
   navigation();
   $("status").textContent = t("Scanning…","Сканирование…");
-  $("viewport").inert = true;
+  $("viewport").inert = $("details").inert = true;
   status();
   try {
-    const next = await request("scan", {scan_id, path, recursive:nextRecursive, folders:nextFolders, refresh:!!options.refresh});
-    if (!next) return;
+    // Run queued additions and their undo against the selection's original revision.
+    if (draftJobs) await draftQueue;
+    let next, target = options.position;
+    const step = target === undefined ? 0 : Math.sign(target-position);
+    while (!cancelRequested) {
+      next = await request("scan", {scan_id, path, recursive:nextRecursive, folders:nextFolders, refresh:!!options.refresh});
+      if (!next) return;
+      if (!next.unavailable) break;
+      const message = t("Folder unavailable: ","Папка недоступна: ")+path;
+      if (!step) throw new Error(message);
+      notice(message);
+      // Skip only missing history entries. Keep them for a later reconnect.
+      target += step;
+      path = history[target];
+      if (!path) return;
+    }
+    if (!next || next.unavailable) return;
+    const accept = !cancelRequested;
+    $("refresh").disabled = true;
+    await request("finish_scan", {scan_id,accept});
+    if (!accept) return;
+    const reset = scan.path !== next.path || nextFolders !== folders;
     folders = nextFolders;
     recursive = nextRecursive;
     if (folders) sorter = false;
@@ -339,12 +394,14 @@ async function navigate(path, options = {}) {
     }
     selection.clear();
     anchor = focused = undefined;
-    if (options.position !== undefined) position = options.position;
+    if (target !== undefined) position = target;
     else if (history[position] !== next.path) {
       history.splice(position+1);
       position = history.push(next.path)-1;
     }
     scan = next;
+    staleDrafts = new Set(next.stale_drafts);
+    indexChanges();
     warnings = [...prefs.warnings,...scan.warnings];
     $("warning").hidden = !warnings.length;
     if (warnings.length) notice(warnings.join("\n"));
@@ -356,7 +413,8 @@ async function navigate(path, options = {}) {
     await search(reset);
   } finally {
     busy = false;
-    $("viewport").inert = false;
+    $("refresh").disabled = false;
+    $("viewport").inert = $("details").inert = false;
     navigation();
     status();
     loadTiles();
@@ -367,7 +425,15 @@ $("open").onclick = async () => navigate(await invoke("pick_folder"));
 $("back").onclick = () => navigate(history[position-1],{position:position-1});
 $("forward").onclick = () => navigate(history[position+1],{position:position+1});
 $("up").onclick = () => navigate(scan.crumbs.at(-2)?.path);
-$("refresh").onclick = () => busy ? invoke("cancel_scan",{scanId:scanSerial}) : navigate(scan.path,{refresh:true});
+$("refresh").onclick = () => {
+  if (!prefs.path) return start();
+  if (busy) {
+    cancelRequested = true;
+    return invoke("cancel_scan",{scanId:scanSerial});
+  }
+  if (!scan.path) return openHome();
+  return navigate(scan.path,{refresh:true});
+};
 $("recursive").onclick = () => navigate(scan.path,{recursive:!recursive});
 $("mode").children[0].onclick = () => folders && navigate(scan.path,{folders:false});
 $("mode").children[1].onclick = () => !folders && navigate(scan.path,{folders:true});
@@ -418,8 +484,18 @@ async function search(reset = true) {
   if (serial !== searchId) return;
   results = ids;
   const visible = new Set(ids);
-  selection = new Set([...selection].filter(id => visible.has(id)));
+  const kept = new Set([...selection].filter(id => visible.has(id)));
+  if (kept.size !== selection.size) {
+    menu.hidden = true;
+    closeRing();
+    if ($("dialog").open && $("dialog").matches(".tag-editor,.tag-search,.rename")) {
+      modal.close();
+      notice(t("Selection changed. Check the selection and try again.","Выделение изменилось. Проверьте выбор и повторите попытку."));
+    }
+  }
+  selection = kept;
   if (!visible.has(focused)) focused = undefined;
+  if (!visible.has(anchor)) anchor = undefined;
   for (const el of document.querySelectorAll("[data-sort]"))
     el.setAttribute("aria-sort",el.dataset.sort === sort ? descending ? "descending" : "ascending" : "none");
   if (reset) $("viewport").scrollTop=0;
@@ -511,13 +587,18 @@ function textField(hint, value="") {
   el.value=value;
   return el;
 }
+function tagMatches(tag, text) {
+  // Match the native filename index even at a Greek word boundary.
+  const key = s => s.toLowerCase().replaceAll("ς","σ");
+  return key(tag).includes(key(text));
+}
 function showTagList() {
   const tags = [...new Set([...include,...exclude,...scan.tags])];
   const input = textField(t("Search tags","Поиск тегов"), $("tagSearch")?.value);
   input.id="tagSearch";
   const list=node("div","chips");
   input.oninput = () => {
-    const found = tags.filter(tag=>tag.toLowerCase().includes(input.value.toLowerCase()));
+    const found = tags.filter(tag=>tagMatches(tag,input.value));
     list.replaceChildren(...found.slice(0,300).map(tag => filterChip(tag,true)));
     if (found.length > 300) list.append(node("p","",t("Narrow your search","Уточните поиск")));
   };
@@ -555,7 +636,20 @@ function layout() {
   $("items").style.height=top+"px";
   render();
 }
-new ResizeObserver(layout).observe(view);
+// Only search/scan should hide the viewport. Hiding it from its own resize
+// callback while the next search is pending triggers a WebView2 resize loop.
+let previousHeight = 0;
+new ResizeObserver(()=>{
+  if (results.length) {
+    // Keep a visible keyboard selection in view when the grid reflows.
+    // If the user scrolled away from it, leave their scroll position alone.
+    const y = focusTop(), oldCols = cols;
+    const inView = y !== undefined && y < view.scrollTop + previousHeight && y + rowHeight > view.scrollTop;
+    layout();
+    if (inView && (cols !== oldCols || view.clientHeight < previousHeight)) scrollToFocus();
+  }
+  previousHeight = view.clientHeight;
+}).observe(view);
 view.onscroll = () => {
   cancelAnimationFrame(frame);
   frame = requestAnimationFrame(render);
@@ -611,8 +705,13 @@ function render() {
   queued=[];
   for (const {i,top,ids} of groups) {
     const heading = button("", () => {
-      if (!folded.delete(i)) folded.add(i);
-      selection.clear(); focused=undefined; status(); details(); layout();
+      if (!folded.delete(i)) {
+        folded.add(i);
+        for (const id of ids) selection.delete(id);
+        if (ids.includes(focused)) focused=undefined;
+        if (ids.includes(anchor)) anchor=undefined;
+      }
+      status(); details(); layout();
     },folded.has(i)?"right":"down","heading");
     heading.style.top=top+"px";
     heading.append(node("span","",i ? t("Untagged","Без тегов") : t("Tagged","С тегами")),node("small","",ids.length));
@@ -661,14 +760,31 @@ function render() {
   if (!busy) loadTiles();
 }
 function visibleIds() { return groups.flatMap(g=>folded.has(g.i)?[]:g.ids); }
-function scrollToFocus() {
+function verticalNeighbor(id, step) {
+  // Each group starts on a fresh row, including after a partially filled row.
+  const open=groups.filter(group=>!folded.has(group.i));
+  const index=open.findIndex(group=>group.ids.includes(id));
+  if (index<0) return open[0]?.ids[0];
+  const ids=open[index].ids, at=ids.indexOf(id);
+  const column=at%cols, rowStart=at-column+step*cols;
+  if (rowStart>=0 && rowStart<ids.length) return ids[Math.min(rowStart+column,ids.length-1)];
+  const next=open[index+step]?.ids;
+  if (!next) return id;
+  const start=step>0 ? 0 : Math.floor((next.length-1)/cols)*cols;
+  return next[Math.min(start+column,next.length-1)];
+}
+function focusTop() {
+  if (focused === undefined) return;
   for (const group of groups) {
     const index = group.ids.indexOf(focused);
-    if (index < 0) continue;
-    const y=group.top+36+Math.floor(index/cols)*rowHeight;
-    if (y<view.scrollTop) view.scrollTop=y;
-    else if (y+rowHeight>view.scrollTop+view.clientHeight) view.scrollTop=y+rowHeight-view.clientHeight;
+    if (index >= 0) return group.top+36+Math.floor(index/cols)*rowHeight;
   }
+}
+function scrollToFocus() {
+  const y=focusTop();
+  if (y===undefined) return;
+  if (y<view.scrollTop) view.scrollTop=y;
+  else if (y+rowHeight>view.scrollTop+view.clientHeight) view.scrollTop=y+rowHeight-view.clientHeight;
 }
 function status() {
   const count = selection.size;
@@ -676,18 +792,21 @@ function status() {
     (count ? t("   ·   Selected ","   ·   Выбрано ") + count : "");
   $("edit").disabled = $("more").disabled = !count || busy;
   $("pick").disabled = !count || busy;
-  $("apply").disabled = $("undo").disabled = busy || writing || reviewing;
+  $("types").disabled = $("allTags").disabled = busy;
+  $("apply").disabled = busy || writing || reviewing || draftJobs>0;
+  $("undo").disabled = busy || writing || reviewing;
   for (const el of view.querySelectorAll("[data-id]"))
     el.setAttribute("aria-selected",selection.has(Number(el.dataset.id)));
   if (focused !== undefined) view.setAttribute("aria-activedescendant","item-"+focused);
   else view.removeAttribute("aria-activedescendant");
 }
 function select(id, e={}) {
+  menu.hidden = true;
   if (e.shiftKey && anchor!==undefined) {
     const order=visibleIds();
     const a=order.indexOf(anchor), b=order.indexOf(id);
     if (a>=0 && b>=0) selection=new Set(order.slice(Math.min(a,b),Math.max(a,b)+1));
-    else selection=new Set([id]);
+    else { anchor=id; selection=new Set([id]); }
   } else {
     anchor=id;
     if (!e.ctrlKey && !e.metaKey) selection.clear();
@@ -696,7 +815,29 @@ function select(id, e={}) {
   focused=id;
   status(); details();
 }
-async function details() {
+let nextPreview, loadingPreview = false;
+async function loadPreview() {
+  if (loadingPreview) return;
+  loadingPreview = true;
+  try {
+    while (nextPreview) {
+      const {row,serial,art,field} = nextPreview;
+      nextPreview = null;
+      try {
+        const result = await request("preview",{id:row.id,size:"preview"});
+        if (serial !== mediaId || scan.rows[row.id] !== row) continue;
+        const img = picture(result.url,row.name);
+        img.dataset.path = row.path;
+        art.replaceChildren(img);
+        if (result.duration) field(t("Duration","Длительность"),Math.round(result.duration)+t(" s"," с"));
+      } catch (e) {
+        if (serial === mediaId && scan.rows[row.id] === row) art.title = String(e);
+      }
+    }
+  } finally { loadingPreview = false; }
+}
+function details() {
+  nextPreview = null;
   const target=$("details"), serial=++mediaId;
   if ($("preview").hidden) {
     target.replaceChildren();
@@ -732,14 +873,8 @@ async function details() {
   if (extra) target.append(node("p","pending",extra.name));
   target.append(info,button(t("Open location","Показать в папке"),()=>shell(row,true),"open","gk-button"));
   if (media(row)) {
-    try {
-      const result=await request("preview",{id:row.id,size:"preview"});
-      if (serial!==mediaId) return;
-      const img=picture(result.url,row.name);
-      img.dataset.path=row.path;
-      art.replaceChildren(img);
-      if (result.duration) field(t("Duration","Длительность"),Math.round(result.duration)+t(" s"," с"));
-    } catch (e) { if (serial===mediaId) art.title=String(e); }
+    nextPreview = {row,serial,art,field};
+    return loadPreview();
   }
 }
 async function shell(row,reveal=false) {
@@ -755,26 +890,46 @@ async function shell(row,reveal=false) {
     if (!busy && scan===source) return request("shell",{...args,confirmed:true});
   })]);
 }
-let viewerId;
+let viewerRows = [], viewerRow, nextFrame, loadingFrame=false;
+async function loadViewerFrame(row, art) {
+  // The worker also handles edits. Keep only the newest pending frame
+  // while the single in-flight decode finishes.
+  nextFrame={row,art};
+  if (loadingFrame) return;
+  loadingFrame=true;
+  try {
+    while (nextFrame) {
+      const {row,art}=nextFrame;
+      nextFrame=null;
+      if (!art.isConnected || !$("dialog").open) break;
+      try {
+        const data=await request("preview",{id:row.id,size:"full"});
+        if (art.isConnected && $("dialog").open) art.replaceChildren(picture(data.url,row.name));
+      } catch (e) { if (art.isConnected) art.textContent=String(e); }
+    }
+  } finally { loadingFrame=false; }
+}
 async function openRow(row) {
+  if (busy || writing || !row || scan.rows[row.id] !== row) return;
   if (row.kind==="folder") return navigate(row.path);
   if (row.kind!=="image") return shell(row);
-  viewerId = row.id;
+  // A debounced search may change the underlying list while the viewer is open.
+  if (!$("dialog").open || !$("dialog").classList.contains("viewer"))
+    viewerRows = visibleIds().map(id=>scan.rows[id]).filter(item=>item.kind==="image");
+  viewerRow = row;
   const art=node("div","art",t("Loading…","Загрузка…"));
   const next = direction => () => stepViewer(direction);
   showDialog(row.name,[art],[
     button(t("Previous","Назад"),next(-1),"left"), button(t("Next","Далее"),next(1),"right"),
     button(t("Open externally","Открыть в приложении"),()=>shell(row),"open","gk-button"),
   ],"viewer");
-  try {
-    const data=await request("preview",{id:row.id,size:"full"});
-    art.replaceChildren(picture(data.url,row.name));
-  } catch (e) { art.textContent=String(e); }
+  return loadViewerFrame(row,art);
 }
 function stepViewer(direction) {
-  const ids=visibleIds().filter(id=>scan.rows[id].kind==="image");
-  const id=ids[(ids.indexOf(viewerId)+direction+ids.length)%ids.length];
-  if (id!==undefined && id!==viewerId) openRow(scan.rows[id]);
+  const at=viewerRows.indexOf(viewerRow);
+  if (at<0) return;
+  const row=viewerRows[(at+direction+viewerRows.length)%viewerRows.length];
+  if (row!==viewerRow) openRow(row);
 }
 function actions(x,y) {
   if (!selection.size || busy) return;
@@ -792,30 +947,45 @@ function actions(x,y) {
 $("more").onclick = e => actions(e.clientX,e.clientY);
 $("edit").onclick = editTags;
 function rename(row) {
+  const current=()=>scan.rows[row.id]===row && selection.size===1 && selection.has(row.id);
+  if (!current()) return;
   const input=textField(t("New name","Новое имя"),row.name);
-  const submit=()=>review("rename",{name:input.value});
+  const submit=()=>current() && review("rename",{ids:[row.id],name:input.value});
   input.onkeydown = e => { if (e.key==="Enter") submit(); };
-  showDialog(t("Rename","Переименовать"),[input],[primary(t("Continue","Продолжить"),submit)]);
+  showDialog(t("Rename","Переименовать"),[input],[primary(t("Continue","Продолжить"),submit)],"rename");
   input.select();
 }
-function removeItems() {
-  if (!selection.size || folders || busy) return;
-  const ids=[...selection], revision=scan.revision;
+async function removeItems() {
+  if (!selection.size || folders || busy || writing || reviewing) return;
+  const ids=[...selection], source=scan, version=dialogVersion;
+  reviewing=true;
+  status();
+  let plan;
+  try { plan=await request("prepare_delete",{ids}); }
+  finally { reviewing=false; status(); }
+  if (scan!==source || busy || version!==dialogVersion || selection.size!==ids.length ||
+      !ids.every(id=>selection.has(id))) return;
   showDialog(t("Move to Recycle Bin?","Переместить в корзину?"),[
-    node("p","",ids.map(id=>scan.rows[id].path).join("\n")),
-  ],[button(t("Cancel","Отмена"),()=>modal.close()),button(t("Delete","Удалить"),async e=>{
-    e.currentTarget.disabled=true;
-    await writeAndRefresh("delete",{ids,revision});
-  },"trash","gk-button danger")]);
+    node("p","",plan.paths.join("\n")),
+  ],[button(t("Cancel","Отмена"),()=>modal.close()),button(t("Delete","Удалить"),()=>
+    writeAndRefresh("delete",{delete_id:plan.delete_id,revision:source.revision}),
+    "trash","gk-button danger")]);
 }
 async function writeAndRefresh(action,args) {
   if (writing || busy) return;
   writing=true;
+  const controls=[...$("dialog").querySelectorAll("button:enabled,input:enabled")];
+  const title=$("dialogTitle").textContent;
+  $("dialogTitle").textContent=action==="delete" ? t("Moving to Recycle Bin…","Перемещение в корзину…")
+    : t("Renaming…","Переименование…");
+  for (const el of controls) el.disabled=true;
   let result;
   try {
     result=await request(action,args);
   } finally {
     writing=false;
+    for (const el of controls) el.disabled=false;
+    $("dialogTitle").textContent=title;
     // Deletion can partially succeed. Retire the old view even if its rescan
     // is later cancelled or the folder can no longer be read.
     if (result || action==="delete") {
@@ -829,11 +999,14 @@ async function writeAndRefresh(action,args) {
       queued=[];
       thumbnails.clear();
       layout();
-      if (result) setPending(result);
-      else details();
+      if (result) {
+        relocateFolders(result.folder_moves);
+        setPending(result);
+      } else details();
       filters();
       await navigate(scan.path);
       if (!scan.stale) view.scrollTop=scrollTop;
+      if (result?.rollback_error) notice(result.rollback_error);
     }
   }
 }
@@ -873,12 +1046,12 @@ function editTags() {
     primary(t("Review changes","Проверить изменения"),()=>{
       insert(); return review("tags",{add:[...add],remove:[...remove]});
     }),
-  ]);
+  ],"tag-editor");
 }
 async function review(mode, options={}) {
   if (reviewing || writing || busy) return;
   const source=scan, version=dialogVersion, wasOpen=$("dialog").open;
-  const controlsToLock=wasOpen ? [...$("dialog").querySelectorAll("#body input:enabled, #actions button:enabled")] : [];
+  const controlsToLock=wasOpen ? [...$("dialog").querySelectorAll("#body input:enabled, #body button:enabled, #actions button:enabled")] : [];
   let response;
   reviewing=true;
   status();
@@ -895,8 +1068,7 @@ async function review(mode, options={}) {
   if (!plan.length) { modal.close(); notice(t("No changes","Нет изменений")); return; }
   const list=node("div","review");
   const checked=new Set();
-  const confirm=primary("",async e=>{
-    e.currentTarget.disabled=true;
+  const confirm=primary("",async ()=>{
     try {
       await writeAndRefresh("commit",{revision:source.revision,plan_id,checked:[...checked]});
     } finally { refresh(); }
@@ -935,19 +1107,41 @@ function draftBar() {
   $("apply").textContent=t("Apply","Применить")+" ("+n+")";
   $("hint").textContent=n ? t("Pending files: ","В черновике: ")+n : t("Drag files to tags or press T","Потяните файл к тегу или нажмите T");
 }
+function indexChanges() {
+  changes=new Map(pending.files.map(file=>[file.path,file]));
+  for (const path of staleDrafts) {
+    // Keep the conflict in Apply/Undo, but hide its tags on the replacement.
+    // Once undone/discarded, a new draft at this path belongs to the current row.
+    if (!changes.delete(path)) staleDrafts.delete(path);
+  }
+}
 function setPending(data) {
   pending=data;
-  changes=new Map(pending.files.map(file=>[file.path,file]));
+  if (data.icons) scan.icons={...scan.icons,...data.icons};
+  indexChanges();
   draftBar(); render(); details();
 }
+let draftJobs=0, draftQueue=Promise.resolve();
 async function draft(op,tag="") {
-  setPending(await request("draft",{op,ids:[...selection],tag}));
+  // A quick Ctrl+Z can arrive before the first addition has been acknowledged.
+  // Snapshot IDs now and serialize edits so an undo cannot overtake an add.
+  const args={op,ids:[...selection],tag,revision:scan.revision};
+  ++draftJobs;
+  status();
+  const run=async()=>{
+    try { setPending(await request("draft",args)); }
+    finally { --draftJobs; status(); }
+  };
+  const job=draftQueue.then(run);
+  draftQueue=job.catch(()=>{}); // A rejected request must not poison later edits.
+  return job;
 }
 $("undo").onclick=()=>draft("undo");
 $("apply").onclick=()=>review("draft");
 $("showFilters").onclick=()=>{showFilters=!showFilters;filters();};
 $("sorter").onclick=()=>{
   if (folders || busy) return;
+  menu.hidden=true;
   sorter=!sorter; showFilters=false; closeRing(); filters(); status(); view.focus();
 };
 $("pick").onclick=()=>openRing();
@@ -1026,21 +1220,37 @@ function searchTags() {
   closeRing();
   const input=textField(t("Find or create a tag","Найти или создать тег"));
   const list=node("div","chips");
+  let inputVersion=0;
   async function add(tag,stay=false) {
     if (!tag) return;
-    await draft("add",tag);
+    const version=dialogVersion;
+    const previous=input.value;
+    if (stay) { input.value="";input.oninput();input.focus(); }
+    const submitted=inputVersion;
+    const active=()=>version===dialogVersion && $("dialog").open && input.isConnected;
+    try {
+      await draft("add",tag);
+    } catch (e) {
+      if (active()) {
+        if (stay && submitted===inputVersion) { input.value=previous;input.oninput(); }
+        error(e);
+      } else notice(e);
+      return;
+    }
+    if (!active()) return;
     if (!stay) modal.close();
-    else { input.value="";input.oninput();input.focus(); }
+    else input.oninput(); // Refresh suggestions without disturbing new text or focus.
   }
   input.oninput=()=>{
-    const tags=[...new Set([...scan.tags,...pending.tags])].filter(tag=>tag.toLowerCase().includes(input.value.toLowerCase()));
+    ++inputVersion;
+    const tags=[...new Set([...scan.tags,...pending.tags])].filter(tag=>tagMatches(tag,input.value));
     list.replaceChildren(...tags.slice(0,200).map(tag=>chip(tag,"",e=>add(tag,e.shiftKey))));
   };
   input.oninput();
   input.onkeydown=e=>{ if(e.key==="Enter") add(input.value.trim(),e.shiftKey); };
   showDialog(t("Add tag","Добавить тег"),[input,list,node("small","",t("Shift+Enter to add another","Shift+Enter, чтобы добавить ещё"))],[
     primary(t("Add","Добавить"),()=>add(input.value.trim())),
-  ]);
+  ],"tag-search");
 }
 ring.onwheel=e=>{e.preventDefault();turnPage(Math.sign(e.deltaY));};
 ring.onclick=e=>{if(e.target===ring)closeRing();};
@@ -1063,7 +1273,7 @@ window.addEventListener("pointermove",e=>{
 window.addEventListener("pointerup",e=>{
   if (!drag || e.button!==0) return;
   if (ring.hidden) {
-    if (!e.ctrlKey && !e.shiftKey) select(drag.id);
+    if (!e.ctrlKey && !e.shiftKey && (selection.size>1 || focused!==drag.id)) select(drag.id);
     drag=null;
     return;
   }
@@ -1087,7 +1297,10 @@ view.oncontextmenu=e=>{
   actions(e.clientX,e.clientY);
 };
 window.addEventListener("keydown",e=>{
-  const key=e.key.toLowerCase();
+  let key=e.key.toLowerCase();
+  // Retain logical Latin shortcuts and use the physical keys on other layouts.
+  if (!/^[a-z]$/.test(key) && /^Key[A-Z]$/.test(e.code)) key=e.code.slice(3).toLowerCase();
+  if (e.code==="Slash" && !e.shiftKey) key="/";
   if (key==="escape" && !menu.hidden) { e.preventDefault();menu.hidden=true;return; }
   if ($("dialog").open) {
     if ($("dialog").classList.contains("viewer")) {
@@ -1096,9 +1309,14 @@ window.addEventListener("keydown",e=>{
     }
     return;
   }
-  if (e.ctrlKey && key==="z" && !drag && !busy && !writing && e.target.tagName!=="INPUT" && pending.files.length) {
+  if (key==="escape" && drag) {
     e.preventDefault();
-    draft("undo").then(()=>{ if (!ring.hidden) drawRing(); });
+    closeRing();
+    return;
+  }
+  if (e.ctrlKey && key==="z" && !drag && !busy && !writing && e.target.tagName!=="INPUT" && (pending.files.length || draftJobs)) {
+    e.preventDefault();
+    if (!reviewing) draft("undo").then(()=>{ if (!ring.hidden) drawRing(); });
     return;
   }
   if (!ring.hidden) {
@@ -1111,46 +1329,71 @@ window.addEventListener("keydown",e=>{
   }
   if (key==="f5" || (e.ctrlKey && key==="r")) { e.preventDefault(); if(!busy) $("refresh").click(); return; }
   if (key==="escape" && busy) return $("refresh").click();
-  if (busy) return;
-  if (e.ctrlKey && key==="f") { e.preventDefault();$("search").select();return; }
+  if (busy || !prefs.path) return;
+  if (e.ctrlKey && key==="f") { e.preventDefault();menu.hidden=true;$("search").select();return; }
+  if (e.ctrlKey && key==="o") { e.preventDefault();menu.hidden=true;$("open").click();return; }
+  if (e.ctrlKey && key==="t") { e.preventDefault();$("sorter").click();return; }
   if (e.target.tagName==="INPUT") return;
-  if (e.ctrlKey && key==="o") { e.preventDefault();$("open").click(); }
-  else if (e.ctrlKey && key==="t") { e.preventDefault();$("sorter").click(); }
-  else if (e.altKey && key==="arrowleft") $("back").click();
+  if (e.altKey && key==="arrowleft") $("back").click();
   else if (e.altKey && key==="arrowright") $("forward").click();
   else if (key==="t" && !e.repeat) openRing();
   else if (key==="f2" && selection.size===1) rename(scan.rows[[...selection][0]]);
   else if (key==="delete" && view.contains(e.target)) removeItems();
   else if (view.contains(e.target) && e.target.tagName!=="BUTTON") {
     if (e.ctrlKey && key==="a") {
-      e.preventDefault(); selection=new Set(visibleIds());status();details();
+      e.preventDefault(); menu.hidden=true;selection=new Set(visibleIds());status();details();
     } else if (key==="enter" && selection.size===1) openRow(scan.rows[[...selection][0]]);
     else if (key.startsWith("arrow") || key==="home" || key==="end") {
       e.preventDefault();
       const ids=visibleIds();
       if (!ids.length) return;
-      const delta={arrowup:-cols,arrowdown:cols,arrowleft:-1,arrowright:1};
-      const at=key==="home"?0:key==="end"?ids.length-1:focused===undefined?0:ids.indexOf(focused)+delta[key];
-      select(ids[Math.min(ids.length-1,Math.max(0,at))],e);
+      if (key==="arrowup" || key==="arrowdown") {
+        select(verticalNeighbor(focused,key==="arrowup"?-1:1),e);
+      } else {
+        const at=key==="home"?0:key==="end"?ids.length-1:focused===undefined?0:
+          ids.indexOf(focused)+(key==="arrowleft"?-1:1);
+        select(ids[Math.min(ids.length-1,Math.max(0,at))],e);
+      }
       scrollToFocus();
     }
   }
 });
 
 async function start() {
-  for (const el of document.querySelectorAll("[data-icon]")) el.prepend(icon(el.dataset.icon));
   $("status").textContent="TagExplorer…";
+  $("refresh").disabled=true;
+  $("settings").disabled=$("theme").disabled=true;
+  document.querySelector(".workspace").inert=true;
   // WebView2 can dispatch the module before the native IPC transport is ready.
   for (let n=0;n<200 && !window.__TAURI__?.core?.invoke;n++)
     await new Promise(resolve=>setTimeout(resolve,25));
-  Object.assign(prefs,await request("startup"));
+  try {
+    Object.assign(prefs,await request("startup"));
+  } catch (reason) {
+    $("status").textContent=t("Startup failed. Press F5 to retry.","Не удалось запустить. Повторите с помощью F5.");
+    error(reason);
+    return;
+  } finally { $("refresh").disabled=false; }
+  $("settings").disabled=$("theme").disabled=false;
+  document.querySelector(".workspace").inert=false;
   prefs.quality=localStorage.getItem("quality") || "balanced";
   tiles=localStorage.getItem("view")==="tiles";
   pressed($("togglePreview"),true);
   if (innerWidth<1050) togglePreview();
   appearance();
   setPending({files:prefs.files||[],tags:prefs.tags||[]});
-  await navigate(prefs.path);
+  return openHome();
+}
+
+async function openHome() {
+  $("notice").hidden=true;
+  try {
+    await navigate(prefs.path);
+  } catch (reason) {
+    $("status").textContent=t("Scan failed. Press F5 to retry.","Не удалось открыть папку. Повторите с помощью F5.");
+    error(reason);
+    return;
+  }
   if (prefs.smoke) {
     let passed=false;
     try {
@@ -1185,17 +1428,163 @@ async function smokeSorter(first) {
   await until(()=>$("details").querySelector("img"));
   const previous=$("details").querySelector("img").src;
   togglePreview();
-  $("sorter").click();
-  select(second);
-  openRing();
+  const press=(key,code,ctrlKey=false)=>view.dispatchEvent(
+    new KeyboardEvent("keydown",{key,code,ctrlKey,bubbles:true,cancelable:true}));
+  // Global shortcuts must work after Ctrl+F. A menu opened on a previous
+  // selection cannot stay actionable once the keyboard moves the focus.
+  press("f","KeyF",true);
+  if (document.activeElement!==$("search")) return false;
+  $("search").dispatchEvent(new KeyboardEvent("keydown",{key:"е",code:"KeyT",ctrlKey:true,bubbles:true}));
+  if (!sorter) return false;
+  actions(10,10);
+  if (menu.hidden) return false;
+  press("ArrowDown","ArrowDown");
+  if (!menu.hidden || selection.has(first)) return false;
+  rename(scan.rows[first]);
+  if ($("dialog").open) return false;
+  select(first);
+  const item=$("item-"+second);
+  item.dispatchEvent(new PointerEvent("pointerdown",{bubbles:true,button:0,buttons:1}));
+  press("Escape","Escape");
+  window.dispatchEvent(new PointerEvent("pointermove",{clientX:50,buttons:1}));
+  if (drag || !ring.hidden || !selection.has(second)) return false;
+  press("е","KeyT");
   await until(()=>ring.querySelector("img"));
   const current=ring.querySelector("img");
   if (current.alt!==scan.rows[second].name || current.src===previous) return false;
   await pickTag(ringTags[0]);
   const checked=()=>ring.querySelector('[data-target="0"] svg');
   if (!checked() || pending.files.length!==1 || pending.files[0].path!==scan.rows[second].path) return false;
-  window.dispatchEvent(new KeyboardEvent("keydown",{key:"z",ctrlKey:true}));
+  press("я","KeyZ",true);
   await until(()=>!pending.files.length);
-  return !ring.hidden && !checked();
+  if (ring.hidden || checked()) return false;
+  press("Escape","Escape");
+
+  // A keyboard undo may not invalidate a plan while Apply is preparing it.
+  await draft("add","smoke");
+  const reviewJob=review("draft");
+  press("z","KeyZ",true);
+  await reviewJob;
+  await draftQueue;
+  if (!$("dialog").open || !pending.files.length) return false;
+  modal.close();
+  await draft("undo");
+
+  // Submit and undo in the same turn, before the first IPC reply.
+  openRing();
+  press("1","Digit1");
+  press("Escape","Escape");
+  press("z","KeyZ",true);
+  await draftQueue;
+  if (pending.files.length || !tagMatches("ΟΣΑ","ΟΣ") || symbols.circle===tagIcon("").textContent) return false;
+
+  // A late Shift+Enter response must not erase the next text.
+  searchTags();
+  const field=$("body").querySelector("input");
+  field.value="red";
+  field.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",shiftKey:true,bubbles:true}));
+  if (field.value) return false;
+  field.value="blue";
+  field.dispatchEvent(new Event("input"));
+  await draftQueue;
+  if (field.value!=="blue" || !pending.files[0]?.tags.includes("red")) return false;
+  modal.close();
+  await draft("undo");
+  select(first,{ctrlKey:true});
+  openRing();
+  $("search").value=scan.rows[first].name;
+  await search();
+  if (!ring.hidden || selection.size!==1 || !selection.has(first)) return false;
+
+  // The search dialog can be open even when there was no ring to close.
+  $("search").value="";
+  await search();
+  select(second,{ctrlKey:true});
+  searchTags();
+  $("search").value=scan.rows[first].name;
+  await search();
+  if ($("dialog").open || selection.size!==1 || !selection.has(first)) return false;
+
+  // A pending filter must invalidate the regular editor too.
+  $("search").value="";
+  await search();
+  select(second,{ctrlKey:true});
+  editTags();
+  $("search").value=scan.rows[second].name;
+  await search();
+  if ($("dialog").open || selection.size!==1 || !selection.has(second)) return false;
+  editTags();
+  const tag=$("body").querySelector(".chip button");
+  tag.click();
+  $("actions").lastElementChild.click();
+  if (!$("body").querySelector(".chip button").disabled) return false;
+  await until(()=>$("body").querySelector(".review"));
+  modal.close();
+
+  // Filter out the anchor, extend the range, then fold the other group.
+  select(first);
+  $("search").value=scan.rows[second].name;
+  await search();
+  select(second,{shiftKey:true});
+  $("search").value="";
+  await search();
+  const plain=groups.find(group=>group.i===1).ids;
+  const other=plain.find(id=>id!==second);
+  if (other===undefined) return false;
+  select(other,{shiftKey:true});
+  if (selection.size!==2 || !selection.has(second)) return false;
+  view.querySelector(".heading").click();
+  if (selection.size!==2) return false;
+  view.querySelector(".heading").click();
+  setTiles(true);
+  select(first);
+  press("ArrowDown","ArrowDown");
+  if (focused!==plain[0]) return false;
+  setTiles(false);
+
+  // An unaccepted scan must not replace the live index or selection.
+  const scan_id=++scanSerial;
+  const staged=await request("scan",{scan_id,path:scan.path,recursive:false,folders:true,refresh:false});
+  if (!staged || staged.revision===scan.revision) return false;
+  await request("finish_scan",{scan_id,accept:false});
+  await search();
+  if (focused!==plain[0] || !results.includes(first)) return false;
+  await removeItems();
+  if (!$("dialog").open || !$("body").textContent.includes(scan.rows[focused].path)) return false;
+  modal.close();
+
+  // Only the latest pending preview may survive a burst of selections.
+  togglePreview();
+  select(first);
+  select(second);
+  select(other);
+  if (nextPreview) return false;
+  await until(()=>!loadingPreview);
+  if ($("details").querySelector("img")) return false;
+  togglePreview();
+
+  // A cancelled scan must leave the pending name query and original
+  // selection coherent. Opening the old preview during that scan is unsafe.
+  $("search").value=scan.rows[first].name;
+  const filtering=search();
+  const scanning=navigate(scan.path,{refresh:true});
+  await openRow(scan.rows[first]);
+  if ($("dialog").open || !$("details").inert) return false;
+  $("refresh").click();
+  await Promise.all([filtering,scanning]);
+  if (results.length!==1 || results[0]!==first || $("details").inert) return false;
+
+  // A burst of viewer keys must end on the last requested image.
+  $("search").value="";
+  await search();
+  openRow(scan.rows[first]);
+  $("search").value=scan.rows[first].name;
+  await search(); // Filtering the list must not shrink the open viewer's sequence.
+  for (let i=0;i<11;i++) press("ArrowRight","ArrowRight");
+  await until(()=>!loadingFrame && $("body").querySelector("img")?.complete);
+  const last=$("body").querySelector("img");
+  modal.close();
+  return last.alt===scan.rows[second].name && last.naturalWidth>0;
 }
+for (const el of document.querySelectorAll("[data-icon]")) el.prepend(icon(el.dataset.icon));
 start();

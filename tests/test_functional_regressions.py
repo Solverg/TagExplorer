@@ -62,6 +62,21 @@ class FunctionalRegressions(unittest.TestCase):
         self.assertEqual(build_tagged_filename(self.root / "memo.log [blue]", [], False), "memo.log")
         self.assertEqual(build_tagged_filename(self.root / "[a.b].txt", [], False), "untitled.txt")
 
+    def test_tag_round_trip_keeps_literal_spaces_around_the_stem(self):
+        names = ("  leading.txt", " note.txt", "note  .txt", "photo   .png",
+                 "untouched  middle.txt", "  both  .ext", ".env", "  no extension")
+        for name in names:
+            for front in (True, False):
+                with self.subTest(name=name, front=front):
+                    tagged = build_tagged_filename(self.root / name, ["one", "two"], front)
+                    self.assertEqual(build_tagged_filename(self.root / tagged, [], front), name)
+                    moved = build_tagged_filename(self.root / tagged, ["one"], not front)
+                    self.assertEqual(build_tagged_filename(self.root / moved, [], not front), name)
+        for front in (True, False):
+            folder = self.root / "  Directory.v1"
+            tagged = build_tagged_filename(folder, ["one"], front, is_directory=True)
+            self.assertEqual(build_tagged_filename(self.root / tagged, [], front, is_directory=True), folder.name)
+
     def test_duplicates_do_not_add_tags_to_other_items(self):
         for view_cls in (FileListWidget, FileTileWidget):
             with self.subTest(view=view_cls.__name__), TemporaryDirectory(dir=self.root) as tmp:
@@ -118,7 +133,19 @@ class FunctionalRegressions(unittest.TestCase):
         b.touch()
         records = FileScanner().scan_directory(self.root)
         tiles.set_files_batched([r for r in records if r["tags"]], [r for r in records if not r["tags"]])
-        QTest.qWait(75)
+        # Each section is populated on a timer, possibly in separate event-loop turns.
+        # Wait for both hit targets before delivering either mouse click.
+        def ready(group):
+            view = group.list_view
+            index = group.model.index(0)
+            rect = view.visualRect(index)
+            return index.isValid() and rect.isValid() and view.indexAt(rect.center()) == index
+
+        for _ in range(200):
+            if all(ready(group) for group in groups):
+                break
+            QTest.qWait(10)
+        self.assertTrue(all(ready(group) for group in groups), "Both tile groups must be ready")
         previews = []
         tiles.selection_changed.connect(previews.append)
 

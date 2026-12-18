@@ -72,11 +72,9 @@ if ($LASTEXITCODE -ne 0) { throw 'The embedded WebView2 UI failed its smoke test
 & $InnoCompiler "/DAppVersion=$version" "/DAppExe=$appExe" "/DOutputDir=$output" (Join-Path $repo 'installer\TagExplorer.iss')
 if ($LASTEXITCODE -ne 0) { throw 'Inno Setup compilation failed.' }
 $setup = Join-Path $output 'TagExplorer-Setup.exe'
-$cleaner = Join-Path $work 'BridgeCleaner.exe'
+$cleaner = Join-Path $repo 'installer\BridgeCleaner.ps1'
 $versionFile = Join-Path $work 'version.txt'
 [System.IO.File]::WriteAllText($versionFile, $version, [System.Text.Encoding]::ASCII)
-& $compiler /nologo /target:winexe /platform:x64 "/out:$cleaner" (Join-Path $repo 'installer\BridgeCleaner.cs')
-if ($LASTEXITCODE -ne 0) { throw 'Update cleanup helper compilation failed.' }
 $bridge = Join-Path $output 'TagExplorer.exe'
 $bridgeVersion = Join-Path $work 'BridgeVersion.cs'
 [System.IO.File]::WriteAllText($bridgeVersion, @"
@@ -87,7 +85,7 @@ using System.Reflection;
 "@, [System.Text.Encoding]::ASCII)
 & $compiler /nologo /target:winexe /platform:x64 /reference:System.Windows.Forms.dll /reference:System.Drawing.dll `
     "/win32icon:$(Join-Path $repo 'app.ico')" "/out:$bridge" `
-    "/resource:$setup,TagExplorer-Setup.exe" "/resource:$cleaner,BridgeCleaner.exe" "/resource:$versionFile,version.txt" `
+    "/resource:$setup,TagExplorer-Setup.exe" "/resource:$cleaner,BridgeCleaner.ps1" "/resource:$versionFile,version.txt" `
     $bridgeVersion (Join-Path $repo 'installer\UpdateBridge.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Legacy-compatible update bridge compilation failed.' }
 $bridgeCheck = Start-Process -FilePath $bridge -ArgumentList '--healthcheck' -WindowStyle Hidden -Wait -PassThru

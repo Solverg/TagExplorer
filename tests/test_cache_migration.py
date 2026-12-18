@@ -14,6 +14,77 @@ from core.cache import CacheDatabaseError, FileCache, HAS_CIPHER, sqlite_engine
 
 
 class CacheMigrationTest(unittest.TestCase):
+    @unittest.skipUnless(HAS_CIPHER, "SQLCipher is not installed")
+    def test_failed_cipher_swap_leaves_old_cache_for_retry(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cache.db"
+            file = Path(tmp) / "old.txt"
+            db = sqlite_engine.connect(str(path))
+            try:
+                db.execute(f"PRAGMA key = '{FileCache._STATIC_KEY}'")
+                db.execute("PRAGMA cipher_compatibility = 3")
+                db.execute("CREATE TABLE files (path TEXT PRIMARY KEY, folder TEXT, filename TEXT, "
+                           "tags TEXT, modified_time REAL, file_type TEXT, thumbnail BLOB)")
+                db.execute("INSERT INTO files VALUES (?,?,?,?,?,?,?)",
+                           (file.as_posix(), tmp, file.name, '["old"]', 10, "document", b"thumbnail"))
+                db.commit()
+            finally:
+                db.close()
+            replace = Path.replace
+
+            def block_swap(export, destination):
+                self.assertTrue(path.is_file())
+                self.assertEqual(destination, path)
+                if sys.platform == "win32":
+                    with export.open("rb"):  # Windows denies the actual rename.
+                        return replace(export, destination)
+                raise PermissionError("busy export")
+
+            with patch("core.cache._get_db_path", return_value=path):
+                with patch.object(Path, "replace", block_swap), self.assertRaisesRegex(CacheDatabaseError, "replace"):
+                    FileCache()
+                self.assertTrue(path.is_file())
+                self.assertFalse(list(path.parent.glob("*.migrating.*")))
+                cache = FileCache()
+                try:
+                    self.assertEqual(cache.get_record(file)["tags"], ["old"])
+                    self.assertEqual(cache.get_thumbnail(file.as_posix()), b"thumbnail")
+                finally:
+                    cache.close()
+
+    def test_current_schema_opens_during_another_writer_transaction(self):
+        with TemporaryDirectory() as tmp, patch("core.cache._get_db_path", return_value=Path(tmp) / "cache.db"):
+            writer = FileCache()
+            try:
+                writer._conn().execute("BEGIN IMMEDIATE")
+                with patch("core.cache.BUSY_TIMEOUT_MS", 50):
+                    reader = FileCache()
+                    reader.close()
+            finally:
+                writer.close()
+
+    def test_migration_expires_only_lossy_tiles_for_transparency_capable_images(self):
+        with TemporaryDirectory() as tmp, patch("core.cache._get_db_path", return_value=Path(tmp) / "cache.db"):
+            cache = FileCache()
+            images = {"art.PNG": b"\xff\xd8old", "saved.png": b"\x89PNG", "photo.jpg": b"\xff\xd8photo"}
+            try:
+                for name, data in images.items():
+                    key = (Path(tmp) / name).as_posix()
+                    cache.update_file(dict(path=key, filename=name, tags=[], modified_time=10, file_type="image"))
+                    cache.update_thumbnail(key, data)
+                cache._conn().execute("PRAGMA user_version = 3")
+                cache._conn().commit()
+            finally:
+                cache.close()
+            cache = FileCache()
+            try:
+                for name, data in images.items():
+                    key = (Path(tmp) / name).as_posix()
+                    self.assertEqual(cache.get_thumbnail(key), None if name == "art.PNG" else data)
+                    self.assertIsNotNone(cache.get_record(Path(key)))
+            finally:
+                cache.close()
+
     def test_unreadable_existing_database_is_not_discarded_without_cipher(self) -> None:
         with TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "cache.db"
