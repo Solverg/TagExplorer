@@ -3,11 +3,13 @@
 :root {
   --faint: rgba(var(--gk-edge-rgb),.13);
   --hover: rgba(var(--gk-edge-rgb),.105);
-  --sub: color-mix(in srgb,var(--gk-muted) 76%,transparent);
+  --sub: #cdd9ef;
   --selected: rgba(151,136,255,.24);
-  --accent: var(--gk-accent);
+  --accent: #d5cdff;
+  --control-bg: rgba(var(--gk-ink-rgb),.12);
+  --rim: #e1ebff19;
   --gk-opacity: .655;
-  --gk-blur: 22px;
+  --gk-blur: 28px;
   --gk-radius: 19px;
   --side: clamp(195px,17vw,254px);
   --preview: clamp(242px,22vw,370px);
@@ -19,12 +21,46 @@ body {
   height: 100dvh; margin: 0; padding: var(--gap);
   display: grid; grid-template-rows: auto minmax(0,1fr); gap: var(--gap);
   background: radial-gradient(ellipse at 7% 5%, #8356ff56, transparent 50%),
-    radial-gradient(ellipse at 90% 90%, #209eff50,transparent 52%),
+    radial-gradient(ellipse at 93% 95%, #20b6ff44,transparent 54%),
+    radial-gradient(ellipse at 6% 100%, #9b7aff40,transparent 45%),
     url("vendor/glasskit/mountain-lake.webp") center/cover;
   user-select: none; overflow: hidden; font-size: 13px;
 }
-[data-gk-theme="light"] body { background-color: #d2d9ff9e; background-blend-mode: soft-light,screen,screen; }
-[data-gk-theme="light"] { --selected: #6742de20; --sub: #495776; }
+[data-gk-theme="light"] body { background-color: #d2d9ff77; background-blend-mode: soft-light,screen,screen,screen; }
+[data-gk-theme="light"] {
+  --selected: #6742de20;
+  --sub: #303e5b;
+  --accent: var(--gk-accent);
+  --control-bg: #ffffff46;
+  --rim: #ffffff4a;
+}
+
+/* Only the shell sits directly over the lake. Keep overlays denser over file names. */
+[data-gk-quality="balanced"] { --gk-quality-blur: 16px; }
+header.gk-glass, .workspace > .gk-glass {
+  --gk-opacity: .28;
+  --gk-theme-opacity-floor: .22;
+  --gk-backdrop-brightness: .78;
+  --gk-saturation: 1.18;
+  --gk-tone-alpha: .05;
+}
+[data-gk-theme="light"] :is(header, .workspace > .gk-glass) {
+  --gk-opacity: .46;
+  --gk-backdrop-brightness: 1.32;
+  --gk-saturation: 1.05;
+}
+@media (forced-colors: none) {
+  header.gk-glass, .workspace > .gk-glass {
+    border-top-color: rgba(var(--gk-light-rgb),.65);
+    border-left-color: rgba(var(--gk-light-rgb),.4);
+    box-shadow: inset 0 1px 1px #ffffff24, inset 0 0 22px var(--rim),
+      0 8px var(--gk-quality-shadow-blur) -8px rgba(var(--gk-ink-rgb),calc(.4 * var(--gk-quality-shadow)));
+  }
+  [data-gk-theme="light"] :is(header, .workspace > .gk-glass) {
+    border-color: #ffffff85;
+    border-top-color: #ffffffef;
+  }
+}
 button, input, select { font: inherit; color: inherit; }
 button, .line, .group, .switch, .toolbar, header, footer, .brand, .actions, .chips, strong, .search, #crumbs {
   display: flex; align-items: center; gap: 8px; min-width: 0;
@@ -57,10 +93,11 @@ h2 { font-size: 18px; font-weight: 600; }
 .spacer { flex: 1; }
 .line { flex: none; }
 .group { gap: 1px; }
-.switch { padding: 3px; background: rgba(var(--gk-ink-rgb),.15); border: 1px solid var(--faint); border-radius: 13px; gap: 2px; flex-shrink: 0; }
+.switch, .search, #crumbs { background: var(--control-bg); border: 1px solid var(--faint); box-shadow: inset 0 1px 1px #ffffff20; }
+.switch { padding: 3px; border-radius: 13px; gap: 2px; flex-shrink: 0; }
 .switch button { min-height: 28px; font-size: 13px; border-radius: 9px; }
 .switch button[aria-pressed=true] { background: rgba(var(--gk-light-rgb),.17); box-shadow: 0 2px 5px #08122622; border-color: var(--faint); }
-[data-gk-theme=light] .switch button[aria-pressed=true] { background: #fff; }
+[data-gk-theme=light] .switch button[aria-pressed=true] { background: #ffffffd4; }
 .switch.small { padding: 2px; border-radius: 10px; }
 .small button { font-size: 11px; min-height: 21px; padding: 0 9px; border-radius: 7px; }
 .link { color: var(--accent); font-size: 12px; min-height: 26px; }
@@ -68,7 +105,7 @@ h2 { font-size: 18px; font-weight: 600; }
 header { min-height: 62px; padding: 8px 13px; gap: 5px; }
 .brand { font-size: 18px; font-weight: 650; letter-spacing: -.5px; width: calc(var(--side) - 10px); flex-shrink: 0; }
 .brand img { width: 38px; height: 38px; }
-.search, #crumbs { border-radius: 12px; background: rgba(var(--gk-ink-rgb),.12); border: 1px solid var(--faint); height: 36px; padding: 0 11px; margin: 0 4px; }
+.search, #crumbs { border-radius: 12px; height: 36px; padding: 0 11px; margin: 0 4px; }
 #crumbs { flex: 1; gap: 1px; padding: 0 7px; overflow: hidden; }
 #crumbs button { overflow: hidden; flex-shrink: 1; display: block; text-overflow: ellipsis; white-space: pre; padding: 0 7px; min-height: 26px; }
 #crumbs button:last-child { font-weight: 600; color: var(--gk-text); flex-shrink: 0; max-width: 60%; }
@@ -118,7 +155,7 @@ main { container-type: inline-size; }
 #draft { padding: 7px 14px; background: var(--selected); }
 #hint { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .columns { display: grid; align-items: center; grid-template-columns: minmax(0,1.7fr) minmax(0,1fr) 84px 93px; gap: 10px; padding: 0 12px; }
-#columns { background: rgba(var(--gk-ink-rgb),.12); padding: 0 26px 0 20px; border-block: 1px solid var(--faint); color: var(--sub); font-size: 12px; min-height: 33px; }
+#columns { background: var(--control-bg); padding: 0 26px 0 20px; border-block: 1px solid var(--faint); color: var(--sub); font-size: 12px; min-height: 33px; }
 #columns button { padding: 0; color: inherit; font-size: inherit; justify-content: start; }
 #columns button[aria-sort=ascending]::after { content: "↑"; }
 #columns button[aria-sort=descending]::after { content: "↓"; }
@@ -161,6 +198,7 @@ footer { padding-block: 8px; border-top: 1px solid var(--faint); color: var(--su
 #details > * { flex-shrink: 0; }
 #details h3 { font-size: 16px; font-weight: 600; overflow-wrap: anywhere; user-select: text; }
 #details .art { height: clamp(135px,26vh,350px); background: #09112530; padding: 0; }
+[data-gk-theme=light] :is(.tile, #details) .art { background: #0d153114; }
 #details .art:has(img) { cursor: zoom-in; }
 dl { display: grid; gap: 13px; margin: 0; border-block: 1px solid var(--faint); padding: 16px 0; }
 dt { color: var(--sub); float: left; margin-right: 8px; }
