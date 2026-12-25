@@ -14,6 +14,33 @@ use std::{
 };
 use tauri::Manager;
 
+#[cfg(windows)]
+mod panels;
+
+// Physical client coordinates: left, top, right, bottom, corner radius.
+type Panel = [i32; 5];
+
+#[derive(Deserialize)]
+struct PanelLayout {
+    panels: Vec<Panel>,
+    maximize: Option<Panel>,
+    blur: bool,
+    through: bool,
+}
+
+#[tauri::command]
+fn sync_panels(window: tauri::WebviewWindow, layout: PanelLayout) -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        panels::sync(window, layout)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, layout);
+        Ok(false)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 enum Request {
@@ -446,9 +473,14 @@ fn main() {
             search,
             pick_folder,
             cancel_scan,
+            sync_panels,
             smoke_complete
         ])
         .on_window_event(|window, event| {
+            #[cfg(windows)]
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                panels::shutdown();
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let state = window.state::<Desktop>();
                 let ru = state.russian.load(Ordering::Relaxed);

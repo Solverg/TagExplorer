@@ -13,12 +13,13 @@
   --gk-radius: 19px;
   --side: clamp(195px,17vw,254px);
   --preview: clamp(242px,22vw,370px);
-  --gap: 13px;
+  --gap: 15px;
+  --inset: 11px;
   font-size: 14px;
   background: var(--gk-canvas);
 }
 body {
-  height: 100dvh; margin: 0; padding: var(--gap);
+  height: 100dvh; margin: 0; padding: var(--inset);
   display: grid; grid-template-rows: auto minmax(0,1fr); gap: var(--gap);
   background: radial-gradient(ellipse at 7% 5%, #8356ff56, transparent 50%),
     radial-gradient(ellipse at 93% 95%, #20b6ff44,transparent 54%),
@@ -35,7 +36,7 @@ body {
   --rim: #ffffff4a;
 }
 
-/* Only the shell sits directly over the lake. Keep overlays denser over file names. */
+/* CSS can sample the lake, but the desktop material is drawn below the WebView. */
 [data-gk-quality="balanced"] { --gk-quality-blur: 16px; }
 header.gk-glass, .workspace > .gk-glass {
   --gk-opacity: .28;
@@ -59,6 +60,70 @@ header.gk-glass, .workspace > .gk-glass {
   [data-gk-theme="light"] :is(header, .workspace > .gk-glass) {
     border-color: #ffffff85;
     border-top-color: #ffffffef;
+  }
+}
+
+:root[data-maximized] { --inset: 6px; --gap: 8px; }
+:root[data-floating], :root[data-floating] body { background: transparent; }
+:root[data-floating] :is(#menu,#dialog,#notice,#ring .gk-glass) { --gk-theme-opacity-floor: .95; }
+:root[data-floating] #dialog::backdrop, :root[data-floating] #ring { background: transparent; }
+/* Keep a solid backing until Windows confirms it can blur the desktop. */
+:root[data-floating] :is(header, .workspace > .gk-glass) {
+  --gk-static-backdrop: none;
+  --gk-theme-opacity-floor: .98;
+  --gk-quality-shadow-blur: var(--inset);
+}
+:root[data-floating][data-blur] :is(header, .workspace > .gk-glass) {
+  --gk-theme-opacity-floor: .59;
+  --gk-opacity: .63;
+}
+:root[data-floating][data-blur][data-gk-theme="light"] :is(header, .workspace > .gk-glass) {
+  --gk-theme-opacity-floor: .65;
+}
+@media (forced-colors: none) {
+  :root[data-floating][data-gk-theme="dark"] :is(header, .workspace > .gk-glass) {
+    --gk-surface-rgb: 7, 15, 42;
+    --glow-left: #5138df58;
+    --glow-right: #6a47b44a;
+    --glow-base: #009ade40;
+    --wash: linear-gradient(160deg, #0310334a, transparent 41%, #16265942);
+    --sub: #e2eaff;
+    --gk-muted: #ebf1ff;
+    --selected: #735ef15e;
+    --control-bg: #01092d42;
+    --rim: #839aff32;
+  }
+  :root[data-floating][data-gk-theme="dark"] .item[aria-selected=true] { --sub: #f5f7ff; }
+  :root[data-floating][data-gk-theme="light"] :is(header, .workspace > .gk-glass) {
+    --gk-surface-rgb: 248, 251, 255;
+    --glow-left: #c3bdff7d;
+    --glow-right: #eeecff70;
+    --glow-base: #ade2ff91;
+    --wash: linear-gradient(165deg, #bfd8ff7d 4%, #c5ddff4d 44%, #d7d6ff88);
+    --sub: #24304d;
+    --control-bg: #ffffff61;
+    --rim: #ffffff66;
+  }
+  /* The top reflection belongs to each pane. The other lights share viewport
+     coordinates but are clipped to the panes, leaving the desktop gaps clear. */
+  :root[data-floating] :is(header, .workspace > .gk-glass) {
+    background-image:
+      linear-gradient(165deg, rgba(var(--gk-light-rgb),var(--gk-quality-highlight)),transparent 24%),
+      radial-gradient(ellipse at 6% 2%, var(--glow-left), transparent 55%),
+      radial-gradient(ellipse at 98% 14%, var(--glow-right), transparent 44%),
+      radial-gradient(ellipse at 86% 102%, var(--glow-base), transparent 61%),
+      var(--wash);
+    background-attachment: scroll, fixed, fixed, fixed, fixed;
+    box-shadow: inset 1px 1px 1px #ffffff3b, inset -1px -1px 1px #c6ddff26,
+      inset 0 0 16px var(--rim), 0 1px 3px #03092644,
+      0 5px var(--gk-quality-shadow-blur) -4px rgba(var(--gk-ink-rgb),var(--gk-quality-shadow));
+  }
+  :root[data-floating] .workspace :is(.chip, .badge, .fileicon, .item[aria-selected=true], button[aria-current=page]) {
+    background-image: linear-gradient(175deg, #ffffff10, transparent 65%);
+    box-shadow: inset 0 1px 1px #ffffff20, inset 0 -1px 1px #0a133321;
+  }
+  :root[data-floating] body:has(#dialog[open], #ring:not([hidden])) :is(header, .workspace > .gk-glass) {
+    filter: brightness(.53);
   }
 }
 button, input, select { font: inherit; color: inherit; }
@@ -102,9 +167,14 @@ h2 { font-size: 18px; font-weight: 600; }
 .small button { font-size: 11px; min-height: 21px; padding: 0 9px; border-radius: 7px; }
 .link { color: var(--accent); font-size: 12px; min-height: 26px; }
 .link svg { height: 14px; width: 14px; }
-header { min-height: 62px; padding: 8px 13px; gap: 5px; }
-.brand { font-size: 18px; font-weight: 650; letter-spacing: -.5px; width: calc(var(--side) - 10px); flex-shrink: 0; }
+header { min-height: 62px; padding: 8px 10px 8px 13px; gap: 5px; }
+.brand { font-size: 18px; font-weight: 650; letter-spacing: -.5px; width: calc(var(--side) - 52px); min-width: max-content; flex-shrink: 0; }
 .brand img { width: 38px; height: 38px; }
+#toggleSidebar svg { transform: scaleX(-1); }
+#caption { margin-left: 5px; border-left: 1px solid var(--faint); padding-left: 7px; flex: none; }
+#caption button { width: 42px; height: 36px; }
+#maximize.hover { background-color: var(--hover); color: var(--gk-text); }
+#closeWindow:hover { background-color: #c42b37; color: white; }
 .search, #crumbs { border-radius: 12px; height: 36px; padding: 0 11px; margin: 0 4px; }
 #crumbs { flex: 1; gap: 1px; padding: 0 7px; overflow: hidden; }
 #crumbs button { overflow: hidden; flex-shrink: 1; display: block; text-overflow: ellipsis; white-space: pre; padding: 0 7px; min-height: 26px; }
@@ -115,14 +185,25 @@ header { min-height: 62px; padding: 8px 13px; gap: 5px; }
 .search:focus-within { border-color: var(--gk-focus); }
 .search input { width: 100%; min-width: 0; outline: 0; border: 0; padding: 0; background: none; color: var(--gk-text); }
 .search input::placeholder { color: var(--sub); }
-.workspace { display: grid; grid-template-columns: var(--side) minmax(0,1fr) var(--preview); gap: var(--gap); min-height: 0; }
+.workspace { display: grid; grid-template: minmax(0,1fr) / var(--side) minmax(0,1fr) var(--preview); gap: var(--gap); min-height: 0; align-items: stretch; }
+.workspace > * { min-height: 0; min-width: 0; }
 .workspace.no-preview { grid-template-columns: var(--side) minmax(0,1fr); }
-#sidebar { min-width: 0; gap: 0; overflow: auto; padding: 14px 10px; }
+#sidebar { gap: 0; overflow: hidden; padding: 14px 10px; }
+.places { margin: 4px -6px 0; padding: 0 6px; overflow: auto; }
 #open { min-height: 38px; margin: 0 4px; flex: none; }
 #sidebar h3 { margin: 20px 12px 7px; font-size: 11px; color: var(--sub); font-weight: 600; letter-spacing: .07em; text-transform: uppercase; }
+#locations h3:first-child { margin-top: 16px; }
 #sidebar button:not(#open) { width: 100%; padding: 0 11px; min-height: 33px; justify-content: start; gap: 11px; }
 #sidebar svg { width: 17px; }
 #sidebar button:not(#open) svg { color: var(--accent); }
+.workspace.compact { --side: 64px; }
+.compact #sidebar { padding: 12px 8px; }
+.compact #sidebar :is(h3,button span) { display: none; }
+.compact #sidebar :is(#open,button:not(#open)) { margin: 0; padding: 0; justify-content: center; }
+.compact .places { padding-top: 6px; }
+.compact #locations h3:not(:first-child) { display: block; font-size: 0; border-top: 1px solid var(--faint); margin: 9px 0; }
+.compact #sidebar button[data-drive]::after { content: attr(data-drive); font-size: 11px; }
+.compact #sidebar button[data-drive] { gap: 3px; }
 #folders { border-top: 1px solid var(--faint); margin-top: 12px; }
 #folders button svg { color: #75c9ff !important; }
 [data-gk-theme=light] #folders button svg { color: #336fa7 !important; }
@@ -194,10 +275,11 @@ footer { padding-block: 8px; border-top: 1px solid var(--faint); color: var(--su
 #warning, .danger, .chip button + button:hover { color: var(--gk-danger); }
 #preview { padding: 15px 17px; }
 #preview > .line { margin-bottom: 14px; }
-#details { overflow: auto; flex: 1; display: flex; flex-direction: column; gap: 15px; }
+#details { overflow: auto; min-height: 0; flex: 1; display: flex; flex-direction: column; gap: 15px; }
 #details > * { flex-shrink: 0; }
 #details h3 { font-size: 16px; font-weight: 600; overflow-wrap: anywhere; user-select: text; }
-#details .art { height: clamp(135px,26vh,350px); background: #09112530; padding: 0; }
+#details .art { height: clamp(135px,30vh,400px); min-height: 100px; flex-shrink: 1; background: #09112530; padding: 0; }
+#reveal { flex: none; margin-top: 14px; }
 [data-gk-theme=light] :is(.tile, #details) .art { background: #0d153114; }
 #details .art:has(img) { cursor: zoom-in; }
 dl { display: grid; gap: 13px; margin: 0; border-block: 1px solid var(--faint); padding: 16px 0; }
@@ -206,6 +288,12 @@ dd { text-align: right; margin: 0; overflow-wrap: anywhere; user-select: text; }
 #menu, #notice { position: fixed; z-index: 20; }
 #menu { border-radius: 14px; padding: 6px; min-width: 170px; max-height: 85vh; overflow: auto; }
 #menu button { width: 100%; justify-content: flex-start; }
+#dialog > #menu {
+  position: absolute; max-height: calc(100% - 8px); overscroll-behavior: contain;
+}
+#dialog > #menu.icon-menu { display: grid; grid-template-columns: repeat(4, 1fr); width: 170px; }
+#dialog > #menu.icon-menu button { justify-content: center; }
+#dialog > #menu.icon-menu button:first-child { grid-column: 1 / -1; }
 #notice { bottom: 20px; left: 50%; transform: translateX(-50%); padding: 14px 19px; max-width: 80vw; max-height: 70vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
 #dialog { width: min(510px,90vw); padding: 20px; }
 #dialog.wide { width: min(760px,90vw); }
@@ -252,12 +340,48 @@ input[type=checkbox] { accent-color: var(--accent); }
   .columns { grid-template-columns: minmax(0,1.6fr) minmax(0,1fr); }
   .toolbar { gap: 4px; padding: 10px; }
 }
-@media (max-width: 1090px) {
-  :root { --side: 177px; --gap: 9px; --preview: 227px; }
-  #preview { padding: 12px; }
+@container (max-width: 405px) {
+  .toolbar, footer, #filter, #draft { padding-inline: 8px; gap: 3px; }
+  #filter .line { gap: 4px; }
+  .toolbar button, #filter .line button { padding-inline: 6px; }
+  #edit span { display: none; }
+}
+@media (max-width: 1160px) {
+  header { gap: 2px; }
+  #caption { margin-left: 2px; padding-left: 3px; }
+  #caption button { width: 36px; }
+  #update span { display: none; }
   .brand { width: auto; margin-right: 7px; }
+}
+@media (max-width: 1090px) {
+  :root { --side: 177px; --gap: 10px; --preview: 227px; --inset: 9px; }
+  #preview { padding: 12px; }
   #open { padding: 5px; }
   #crumbs > :nth-last-child(n+4) { display: none; }
+}
+@media (max-width: 1000px) {
+  .brand span { display: none; }
+  .brand { padding-right: 14px; }
+  .search { width: 148px; }
+}
+@media (max-width: 829px) {
+  :root { --preview: clamp(207px,29vw,227px); }
+  header { padding-inline: 8px; }
+  header button, header #update { padding-inline: 7px; }
+  .search { width: 126px; padding-inline: 6px; gap: 4px; }
+  .brand { margin-right: 2px; padding-right: 6px; }
+  #caption button { width: 31px; }
+  #crumbs > :not(:last-child) { display: none; }
+  #crumbs button:last-child { max-width: 100%; }
+}
+@media (max-height: 650px) {
+  #tags { max-height: 64px; }
+  #details { gap: 10px; }
+  #details .art { height: 132px; }
+  #details h3 { font-size: 14px; }
+  #details dl { gap: 7px; padding-block: 9px; }
+  #preview > .line { margin-bottom: 8px; }
+  #reveal { margin-top: 8px; }
 }
 @media (prefers-reduced-motion: reduce) {
   button:active:not(:disabled) { transform: none; }

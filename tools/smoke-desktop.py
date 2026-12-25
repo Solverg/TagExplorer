@@ -20,7 +20,7 @@ def main():
         env = dict(os.environ, USERPROFILE=str(profile), APPDATA=str(profile / "AppData/Roaming"),
                    LOCALAPPDATA=str(profile / "AppData/Local"), WEBVIEW2_USER_DATA_FOLDER=str(Path(tmp) / "wv2"))
         subprocess.run([str(executable), "--ui-smoke"], env=env, check=True, cwd=executable.parent, timeout=120)
-        print("WebView2, GlassKit, search, thumbnails, grouped selection, sorter, quick undo, tag editor and viewer passed.")
+        print("WebView2, GlassKit, panel layout, search, thumbnails, grouped selection, sorter, quick undo, tag editor and viewer passed.")
 
 
 if __name__ == "__main__":

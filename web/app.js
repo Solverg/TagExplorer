@@ -1,5 +1,6 @@
 import { createGlassModal, setAppearance } from "./vendor/glasskit/index.js";
 import { icon } from "./icons.js";
+import { fitSidebar, initFrame, refreshFrame } from "./frame.js";
 
 const $ = id => document.getElementById(id);
 const invoke = (cmd, args) => window.__TAURI__.core.invoke(cmd, args);
@@ -82,15 +83,20 @@ function showDialog(title, body, actions = [], cls = "") {
   modal.open();
   $("body").querySelector("input:not([type=checkbox])")?.focus();
 }
-function popup(x, y, controls) {
+function popup(x, y, controls, kind) {
   const container = $("dialog").open ? $("dialog") : document.body;
   container.append(menu);
   menu.replaceChildren(...controls);
+  menu.classList.toggle("icon-menu", kind === "icons");
+  menu.style.left = menu.style.top = "0px";
   menu.hidden = false;
   const rect = container.getBoundingClientRect();
-  menu.style.left = Math.max(3, Math.min(x - rect.x, rect.width-menu.offsetWidth-5)) + "px";
-  menu.style.top = Math.max(3, Math.min(y - rect.y, rect.height-menu.offsetHeight-5)) + "px";
-  controls[0]?.focus();
+  const left = Math.max(4, Math.min(x - rect.left - container.clientLeft, container.clientWidth - menu.offsetWidth - 4));
+  const top = Math.max(4, Math.min(y - rect.top - container.clientTop, container.clientHeight - menu.offsetHeight - 4));
+  menu.style.left = left + container.scrollLeft + "px";
+  menu.style.top = top + container.scrollTop + "px";
+  menu.scrollTop = 0;
+  controls[0]?.focus({preventScroll:true});
 }
 menu.onclick = () => menu.hidden = true;
 document.addEventListener("pointerdown", e => { if (!menu.contains(e.target)) menu.hidden = true; });
@@ -120,6 +126,9 @@ function appearance() {
     if (prop === "title") label(el, el.title);
   }
   $("theme").replaceChildren(icon(prefs.theme === "dark" ? "sun" : "moon"));
+  label($("open"), $("open").textContent);
+  label($("edit"), $("edit").textContent);
+  refreshFrame();
   $("search").placeholder = folders ? t("Search folders","Поиск папок") : t("Search files","Поиск файлов");
 }
 async function save() {
@@ -145,6 +154,18 @@ $("settings").onclick = () => {
   for (const [key,en,ru] of [["high","High","Высокое"],["balanced","Balanced","Среднее"],["low","Low","Низкое"]])
     quality.add(new Option(t(en,ru),key));
   quality.value = prefs.quality;
+  const floating = node("input");
+  floating.type = "checkbox";
+  floating.checked = localStorage.getItem("background") !== "lake";
+  const panels = node("label","line",t("Float panels over the desktop","Парящие панели над рабочим столом"));
+  panels.prepend(floating);
+  const through = node("input");
+  through.type = "checkbox";
+  through.checked = localStorage.getItem("clickThrough") === "on";
+  const gaps = node("label","line",t("Click through gaps to other windows","Пропускать клики между панелями в другие окна"));
+  gaps.prepend(through);
+  floating.onchange = () => through.disabled = !floating.checked;
+  floating.onchange();
   const front = node("input");
   front.type = "checkbox";
   front.checked = prefs.front;
@@ -158,11 +179,14 @@ $("settings").onclick = () => {
   const version = node("div","line update-version","TagExplorer " + prefs.version);
   version.append(button(t("Check for updates","Проверить обновления"), () => showUpdates(openSettings),"refresh","gk-button"));
   const openSettings = () => showDialog(t("Settings","Настройки"), [
-    node("label","",t("Language","Язык")), language, node("label","",t("Glass quality","Качество стекла")), quality, row,
+    node("label","",t("Language","Язык")), language, node("label","",t("Glass quality","Качество стекла")), quality,
+    panels, gaps, row,
     version, onLaunch,
   ], [primary(t("Save","Сохранить"), async () => {
     Object.assign(prefs,{language:language.value, front:front.checked, quality:quality.value});
     localStorage.setItem("quality", quality.value);
+    localStorage.setItem("background", floating.checked ? "desktop" : "lake");
+    localStorage.setItem("clickThrough", through.checked ? "on" : "off");
     localStorage.setItem("autoUpdates", auto.checked ? "on" : "off");
     modal.close();
     await save();
@@ -321,6 +345,7 @@ function navigation() {
   $("locations").replaceChildren(node("h3","",t("Quick access","Быстрый доступ")));
   const add = (id, key, name, path) => {
     const b = label(button("",() => navigate(path),key,"gk-sidebar-item"),path);
+    if (key === "drive") b.dataset.drive = path.slice(0,2);
     b.append(node("span","ellipsis",name));
     if (path === scan.path) b.setAttribute("aria-current","page");
     $(id).append(b);
@@ -340,7 +365,9 @@ function navigation() {
       add("folders","folder",name,scan.path.replace(/[\\/]$/,"") + "\\" + name);
     count += 80;
     if (count < scan.children.length) {
-      const b = button(t("Show more","Показать ещё"),more);
+      const title = t("Show more","Показать ещё");
+      const b = label(button("",more,"more"),title);
+      b.append(node("span","ellipsis",title));
       b.id = "loadMore";
       $("folders").append(b);
     }
@@ -360,7 +387,7 @@ async function navigate(path, options = {}) {
   closeRing();
   navigation();
   $("status").textContent = t("Scanning…","Сканирование…");
-  $("viewport").inert = $("details").inert = true;
+  $("viewport").inert = $("details").inert = $("reveal").inert = true;
   status();
   try {
     // Run queued additions and their undo against the selection's original revision.
@@ -414,7 +441,7 @@ async function navigate(path, options = {}) {
   } finally {
     busy = false;
     $("refresh").disabled = false;
-    $("viewport").inert = $("details").inert = false;
+    $("viewport").inert = $("details").inert = $("reveal").inert = false;
     navigation();
     status();
     loadTiles();
@@ -451,6 +478,7 @@ function togglePreview() {
   $("preview").hidden = !$("preview").hidden;
   $("preview").parentElement.classList.toggle("no-preview",$("preview").hidden);
   pressed($("togglePreview"),!$("preview").hidden);
+  fitSidebar();
   details();
 }
 $("togglePreview").onclick = $("closePreview").onclick = togglePreview;
@@ -532,7 +560,7 @@ function chooseIcon(tag,e) {
       filters(); render(); details();
       if (!$("ring").hidden) drawRing();
     })
-  ));
+  ), "icons");
 }
 function chip(tag,state,click,negative,count) {
   const box = node("span","chip " + state);
@@ -649,6 +677,8 @@ new ResizeObserver(()=>{
     if (inView && (cols !== oldCols || view.clientHeight < previousHeight)) scrollToFocus();
   }
   previousHeight = view.clientHeight;
+  // The sidebar can fold after the window resize event has already fired.
+  if (!ring.hidden) positionRing();
 }).observe(view);
 view.onscroll = () => {
   cancelAnimationFrame(frame);
@@ -839,6 +869,8 @@ async function loadPreview() {
 function details() {
   nextPreview = null;
   const target=$("details"), serial=++mediaId;
+  $("reveal").hidden = true;
+  $("reveal").onclick = null;
   if ($("preview").hidden) {
     target.replaceChildren();
     return;
@@ -871,7 +903,9 @@ function details() {
   if (row.tags.length) target.append(tags);
   const extra=changes.get(row.path);
   if (extra) target.append(node("p","pending",extra.name));
-  target.append(info,button(t("Open location","Показать в папке"),()=>shell(row,true),"open","gk-button"));
+  target.append(info);
+  $("reveal").hidden = false;
+  $("reveal").onclick = () => shell(row,true);
   if (media(row)) {
     nextPreview = {row,serial,art,field};
     return loadPreview();
@@ -1147,20 +1181,32 @@ $("sorter").onclick=()=>{
 $("pick").onclick=()=>openRing();
 const pages=new Map();
 const ring=$("ring");
-let drag=null, ringTags=[], page=0, center, hot;
+let drag=null, ringTags=[], page=0, hot;
 function closeRing() {
   ring.hidden=true;
   drag=hot=null;
   ring.replaceChildren();
 }
-function openRing(x,y) {
+function positionRing() {
+  const rect=view.getBoundingClientRect();
+  const x=drag?.x ?? rect.left+rect.width/2;
+  const y=drag?.y ?? rect.top+rect.height/2;
+  ring.style.setProperty("--ring-x", Math.max(268,Math.min(innerWidth-268,x))+"px");
+  ring.style.setProperty("--ring-y", Math.max(220,Math.min(innerHeight-220,y))+"px");
+  // A release after a resize must not apply the previously hovered tag.
+  hot?.classList.remove("hot");
+  hot=null;
+}
+window.addEventListener("resize",()=>{
+  if (!menu.hidden) menu.hidden=true;
+  if (!ring.hidden) positionRing();
+});
+function openRing() {
   if (!sorter || !selection.size || busy) return;
   ringTags=[...new Set([...scan.tags,...pending.tags])];
   if (!ringTags.length) return searchTags();
   page=Math.min(pages.get(scan.path)||0,Math.ceil(ringTags.length/6)-1);
-  const rect=view.getBoundingClientRect();
-  center=[Math.max(268,Math.min(innerWidth-268,x??rect.left+rect.width/2)),
-    Math.max(220,Math.min(innerHeight-220,y??rect.top+rect.height/2))];
+  positionRing();
   ring.hidden=false;
   drawRing();
 }
@@ -1173,7 +1219,8 @@ function drawRing() {
   hot=null;
   ring.replaceChildren();
   const place=(el,x,y)=>{
-    el.style.left=center[0]+x+"px"; el.style.top=center[1]+y+"px";
+    el.style.left=`calc(var(--ring-x) + ${x}px)`;
+    el.style.top=`calc(var(--ring-y) + ${y}px)`;
     ring.append(el);
   };
   const tags=ringTags.slice(page*6,page*6+6);
@@ -1264,7 +1311,7 @@ view.onpointerdown=e=>{
   if (sorter && selection.has(id)) drag={x:e.clientX,y:e.clientY,id};
 };
 window.addEventListener("pointermove",e=>{
-  if (drag && ring.hidden && Math.hypot(e.clientX-drag.x,e.clientY-drag.y)>6) openRing(drag.x,drag.y);
+  if (drag && ring.hidden && Math.hypot(e.clientX-drag.x,e.clientY-drag.y)>6) openRing();
   if (ring.hidden) return;
   hot?.classList.remove("hot");
   hot=document.elementFromPoint(e.clientX,e.clientY)?.closest("#ring [data-target]");
@@ -1368,6 +1415,7 @@ async function start() {
   for (let n=0;n<200 && !window.__TAURI__?.core?.invoke;n++)
     await new Promise(resolve=>setTimeout(resolve,25));
   try {
+    initFrame();
     Object.assign(prefs,await request("startup"));
   } catch (reason) {
     $("status").textContent=t("Startup failed. Press F5 to retry.","Не удалось запустить. Повторите с помощью F5.");
@@ -1426,6 +1474,21 @@ async function smokeSorter(first) {
   if ($("preview").hidden) togglePreview();
   select(first);
   await until(()=>$("details").querySelector("img"));
+  const bounds = el => el.getBoundingClientRect();
+  const aligned = () => {
+    const main = bounds(document.querySelector("main"));
+    return [$("sidebar"), $("preview")].every(p =>
+      bounds(p).top === main.top && bounds(p).bottom === main.bottom);
+  };
+  if ($("caption").hidden || !aligned() || $("reveal").hidden ||
+      bounds($("reveal")).bottom > bounds($("preview")).bottom) return false;
+  if (innerWidth >= 830) {
+    const original = bounds($("sidebar")).width;
+    $("toggleSidebar").click();
+    if (bounds($("sidebar")).width >= original || !aligned()) return false;
+    $("toggleSidebar").click();
+    if (bounds($("sidebar")).width !== original || !aligned()) return false;
+  }
   const previous=$("details").querySelector("img").src;
   togglePreview();
   const press=(key,code,ctrlKey=false)=>view.dispatchEvent(
@@ -1438,6 +1501,9 @@ async function smokeSorter(first) {
   if (!sorter) return false;
   actions(10,10);
   if (menu.hidden) return false;
+  window.dispatchEvent(new Event("resize"));
+  if (!menu.hidden) return false;
+  actions(10,10);
   press("ArrowDown","ArrowDown");
   if (!menu.hidden || selection.has(first)) return false;
   rename(scan.rows[first]);
@@ -1515,6 +1581,13 @@ async function smokeSorter(first) {
   if ($("dialog").open || selection.size!==1 || !selection.has(second)) return false;
   editTags();
   const tag=$("body").querySelector(".chip button");
+  tag.dispatchEvent(new MouseEvent("contextmenu",{bubbles:true,cancelable:true,
+    clientX:bounds(tag).left,clientY:bounds(tag).top}));
+  const dialog=$("dialog");
+  if (menu.hidden || menu.parentElement!==dialog || menu.scrollHeight>menu.clientHeight ||
+      bounds(menu.lastElementChild).bottom>bounds(dialog).bottom || dialog.scrollHeight>dialog.clientHeight) return false;
+  press("Escape","Escape");
+  if (!menu.hidden || !dialog.open) return false;
   tag.click();
   $("actions").lastElementChild.click();
   if (!$("body").querySelector(".chip button").disabled) return false;
@@ -1569,10 +1642,10 @@ async function smokeSorter(first) {
   const filtering=search();
   const scanning=navigate(scan.path,{refresh:true});
   await openRow(scan.rows[first]);
-  if ($("dialog").open || !$("details").inert) return false;
+  if ($("dialog").open || !$("details").inert || !$("reveal").inert) return false;
   $("refresh").click();
   await Promise.all([filtering,scanning]);
-  if (results.length!==1 || results[0]!==first || $("details").inert) return false;
+  if (results.length!==1 || results[0]!==first || $("details").inert || $("reveal").inert) return false;
 
   // A burst of viewer keys must end on the last requested image.
   $("search").value="";

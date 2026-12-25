@@ -91,10 +91,22 @@ case. Only the tag text goes into filenames.
 
 ## Appearance and Navigation
 
-TagExplorer starts in dark mode by default. Use the sun or moon in the top bar
-to switch themes. Settings controls glass quality, language and tag placement.
-Low quality disables backdrop blur. The WebView respects the reduced motion
-and reduced transparency preferences it receives from the system.
+TagExplorer opens as four floating panels in one window. Drag the logo or
+empty space in the top bar to move them together. Double-click there to
+maximize or restore. Hover over the maximize button for Windows 11 Snap
+Layouts. The left and right pane buttons collapse navigation and toggle
+preview. At narrow widths, opening the preview folds navigation into icons.
+
+Use the sun or moon to switch themes. In **Settings**, turn off **Float
+panels over the desktop** to restore the built-in lake background. Windows 11
+can blur the desktop behind each floating panel. Low glass quality, disabled
+system effects and unsupported systems use denser panels instead. TagExplorer
+respects reduced motion and transparency preferences reported by the WebView.
+
+**Click through gaps to other windows** is off by default. When enabled, clicks
+between floating panels reach the window underneath. The outer edge stays
+available for resizing. Menus, dialogs, notifications and the sorter ring
+temporarily suspend click-through.
 
 Use **Ctrl+O** to choose a folder, **Alt+Left / Right** to navigate, **Ctrl+F**
 to search names, **F5** to rescan and **Esc** to cancel a scan. Click a column

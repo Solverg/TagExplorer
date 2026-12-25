@@ -1,5 +1,5 @@
 <!doctype html>
-<html class="gk" data-gk-theme="dark" lang="en">
+<html class="gk" data-gk-theme="dark" data-floating lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -10,8 +10,9 @@
   <script type="module" src="app.js"></script>
 </head>
 <body>
-  <header class="gk-glass" data-gk-material="satin">
-    <div class="brand"><img src="app.ico" alt="">TagExplorer</div>
+  <header class="gk-glass" data-gk-material="satin" data-tauri-drag-region="deep">
+    <div class="brand"><img src="app.ico" alt="" draggable="false"><span>TagExplorer</span></div>
+    <button id="toggleSidebar" data-icon="panel" title="Navigation pane" data-ru="Панель навигации" aria-controls="sidebar" aria-expanded="true"></button>
     <div class="group">
       <button id="back" data-icon="left" title="Back" data-ru="Назад" disabled></button>
       <button id="forward" data-icon="right" title="Forward" data-ru="Вперёд" disabled></button>
@@ -23,13 +24,20 @@
     <button id="theme" title="Switch theme" data-ru="Сменить тему"></button>
     <button id="update" class="gk-button" data-icon="Download" title="Update available" data-ru="Доступно обновление" hidden><span></span></button>
     <button id="settings" data-icon="settings" title="Settings" data-ru="Настройки"></button>
-    <button id="togglePreview" data-icon="panel" title="Preview pane" data-ru="Панель просмотра"></button>
+    <button id="togglePreview" data-icon="panel" title="Preview pane" data-ru="Панель просмотра" aria-controls="preview"></button>
+    <div id="caption" class="group" hidden>
+      <button id="minimize" data-icon="minimize" title="Minimize" data-ru="Свернуть"></button>
+      <button id="maximize" data-icon="maximize" title="Maximize" data-ru="Развернуть"></button>
+      <button id="closeWindow" data-icon="close" title="Close TagExplorer" data-ru="Закрыть TagExplorer"></button>
+    </div>
   </header>
   <div class="workspace">
     <aside class="gk-glass gk-sidebar" id="sidebar" data-gk-tone="iris">
       <button class="gk-button" data-gk-variant="primary" id="open" data-icon="open"><span data-ru="Открыть папку">Open folder</span></button>
-      <div id="locations"></div>
-      <div id="folders"></div>
+      <div class="places">
+        <div id="locations"></div>
+        <div id="folders"></div>
+      </div>
     </aside>
     <main class="gk-glass gk-panel" data-gk-tone="ocean">
       <section class="toolbar">
@@ -89,6 +97,7 @@
         <button id="closePreview" data-icon="close" title="Close" data-ru="Закрыть"></button>
       </div>
       <div id="details"></div>
+      <button id="reveal" class="gk-button" data-icon="open" hidden><span data-ru="Показать в папке">Open location</span></button>
     </aside>
   </div>
   <dialog class="gk-glass gk-modal" data-gk-material="dense" aria-labelledby="dialogTitle" id="dialog">

@@ -8,6 +8,7 @@ const paths = {
   sun: "M17 12a5 5 0 11-10 0 5 5 0 0110 0M12 1v2m0 18v2M1 12h2m18 0h2M4 4l2 2m12 12l2 2M4 20l2-2M18 6l2-2",
   moon: "M21 13A9 9 0 1111 3a7 7 0 0010 10Z",
   panel: "M4 4h16q2 0 2 2v12q0 2-2 2H4q-2 0-2-2V6q0-2 2-2ZM15 4v16",
+  minimize: "M5 12h14", maximize: "M5 5h14v14H5Z", restore: "M5 8h11v11H5ZM8 8V5h11v11h-3",
   folder: "M2 18V6q0-2 2-2h5l3 3h8q2 0 2 2v9q0 2-2 2H4q-2 0-2-2Z",
   open: "M2 18V6q0-2 2-2h5l3 3h8v3M2 19l3-9h18l-3 10H3Z",
   document: "M5 3h10l4 4v14H5ZM9 12h6m-6 4h5M13 3v5h5",
