@@ -5,6 +5,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from core.cache import FileCache
+from core.metadata import reserved
 from core.scanner import FileScanner
 
 
@@ -48,6 +49,6 @@ def scan_folder(
         if not paths:
             return []
         records = cache.get_files_under(folder) if recursive else cache.get_all_files(folder)
-        return [row for row in records if row["path"] in paths] if incomplete else records
+        return [row for row in records if not reserved(row["filename"]) and (not incomplete or row["path"] in paths)]
     finally:
         cache.close()

@@ -42,6 +42,20 @@ fn sync_panels(window: tauri::WebviewWindow, layout: PanelLayout) -> Result<bool
 }
 
 #[derive(Serialize, Deserialize)]
+struct RepairChoice {
+    row: usize,
+    action: String,
+    target: Option<usize>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MigrationGoal {
+    Before,
+    After,
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 enum Request {
     Startup,
@@ -60,15 +74,46 @@ enum Request {
         folders: bool,
         recursive: bool,
         refresh: bool,
+        #[serde(default)]
+        metadata: bool,
+        #[serde(default)]
+        background: bool,
+        #[serde(default)]
+        live: bool,
+        #[serde(default)]
+        pinned: Vec<String>,
+        #[serde(default)]
+        revision: u64,
+        #[serde(default)]
+        retain: Vec<usize>,
     },
     FinishScan {
         scan_id: u64,
         accept: bool,
     },
+    MetadataStep {
+        revision: u64,
+    },
     Preview {
         revision: u64,
         id: usize,
         size: String,
+    },
+    CheckMetadata {
+        revision: u64,
+    },
+    ReviewMigration {
+        revision: u64,
+    },
+    ResolveMigration {
+        revision: u64,
+        plan_id: u64,
+        goal: MigrationGoal,
+    },
+    PrepareRepair {
+        revision: u64,
+        check_id: u64,
+        choices: Vec<RepairChoice>,
     },
     Review {
         revision: u64,
@@ -88,6 +133,9 @@ enum Request {
         op: String,
         ids: Vec<usize>,
         tag: String,
+        plan_id: Option<u64>,
+        #[serde(default)]
+        delta: bool,
     },
     PrepareDelete {
         revision: u64,
@@ -244,6 +292,8 @@ impl Desktop {
     fn reserve_write(&self, request: &Request) -> Option<PendingWrite> {
         match request {
             Request::Commit { .. }
+            | Request::MetadataStep { .. }
+            | Request::ResolveMigration { .. }
             | Request::Draft { .. }
             | Request::Delete { .. }
             | Request::InstallUpdate { .. } => {
@@ -308,6 +358,21 @@ fn search_key(value: &str) -> String {
 }
 
 impl Index {
+    fn update_tags(&mut self, revision: u64, data: &Value) -> Result<(), String> {
+        if self.revision != revision {
+            return Err("Selection expired".into());
+        }
+        for update in data["updates"]
+            .as_array()
+            .ok_or("Invalid metadata update")?
+        {
+            let id = usize::deserialize(&update["id"]).map_err(|e| e.to_string())?;
+            let entry = self.entries.get_mut(id).ok_or("Invalid row")?;
+            entry.tags = Vec::deserialize(&update["tags"]).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
     fn search(&self, query: Query) -> Result<Vec<usize>, String> {
         if self.revision != query.revision {
             return Err("Selection expired".into());
@@ -393,8 +458,8 @@ async fn request(app: tauri::AppHandle, request: Request) -> Result<Value, Strin
         }
         let result = engine.call(&request, || state.cancelled(&request));
         if let Ok(data) = &result {
-            if let Some(files) = data["files"].as_array() {
-                state.dirty.store(!files.is_empty(), Ordering::Release);
+            if let Some(total) = data["total"].as_u64() {
+                state.dirty.store(total != 0, Ordering::Release);
             }
             if let Request::Settings { language, .. } = &request {
                 state.russian.store(language == "ru", Ordering::Relaxed);
@@ -413,12 +478,17 @@ async fn request(app: tauri::AppHandle, request: Request) -> Result<Value, Strin
             app.exit(0);
             return Ok(data);
         }
-        if matches!(request, Request::Commit { .. } | Request::Delete { .. }) {
+        if matches!(
+            request,
+            Request::Commit { .. } | Request::Delete { .. } | Request::ResolveMigration { .. }
+        ) {
             engine.staged = None;
             *state.index.lock().unwrap() = Index {
                 revision: data["revision"].as_u64().ok_or("Invalid revision")?,
                 entries: Vec::new(),
             };
+        } else if let Request::MetadataStep { revision } = request {
+            state.index.lock().unwrap().update_tags(revision, &data)?;
         } else if let Request::Scan { scan_id, .. } = request {
             if data.is_null() || data["unavailable"] == true {
                 return Ok(data);
@@ -522,6 +592,79 @@ mod tests {
     use super::*;
 
     #[test]
+    fn background_tags_only_update_the_accepted_search_index() {
+        let mut index = Index {
+            revision: 2,
+            entries: vec![serde_json::from_value(serde_json::json!({
+                "id":0,"name":"a","kind":"image","size":1,"modified":0,"tags":[]
+            }))
+            .unwrap()],
+        };
+        let data = serde_json::json!({"updates":[{"id":0,"tags":["Лето"]}]});
+        assert!(index.update_tags(1, &data).is_err());
+        assert!(index.entries[0].tags.is_empty());
+        index.update_tags(2, &data).unwrap();
+        let query = Query {
+            revision: 2,
+            include: HashSet::from(["Лето".to_string()]),
+            ..Default::default()
+        };
+        assert_eq!(index.search(query).unwrap(), [0]);
+        let request = Request::MetadataStep { revision: 2 };
+        assert!(Desktop::default().reserve_write(&request).is_some());
+        assert_eq!(
+            serde_json::to_value(request).unwrap()["action"],
+            "metadata_step"
+        );
+    }
+
+    #[test]
+    fn switching_storage_is_a_scan_with_revision_bound_row_ids() {
+        let mut data = serde_json::json!({
+            "action":"scan", "scan_id":8, "revision":7, "path":"C:/example",
+            "folders":false, "recursive":true, "refresh":false, "metadata":true, "retain":[2,0]
+        });
+        let request: Request = serde_json::from_value(data.clone()).unwrap();
+        assert!(Desktop::default().reserve_write(&request).is_none());
+        let forwarded = serde_json::to_value(&request).unwrap();
+        assert_eq!(forwarded["revision"], 7);
+        assert_eq!(forwarded["retain"], data["retain"]);
+        data["retain"][0] = "C:/example/other".into();
+        assert!(serde_json::from_value::<Request>(data).is_err());
+    }
+
+    #[test]
+    fn migration_recovery_is_a_guarded_write_with_two_choices() {
+        let desktop = Desktop::default();
+        let mut data = serde_json::json!({
+            "action":"resolve_migration", "revision":4, "plan_id":7, "goal":"before"
+        });
+        for goal in ["before", "after"] {
+            data["goal"] = goal.into();
+            let request: Request = serde_json::from_value(data.clone()).unwrap();
+            let _guard = desktop.reserve_write(&request).unwrap();
+            assert!(desktop.writing());
+        }
+        assert!(!desktop.writing());
+        data["goal"] = "erase".into();
+        assert!(serde_json::from_value::<Request>(data).is_err());
+    }
+
+    #[test]
+    fn metadata_repairs_only_pass_numeric_destinations_to_the_engine() {
+        let mut data = serde_json::json!({
+            "action":"prepare_repair","revision":1,"check_id":2,
+            "choices":[{"row":0,"action":"bind","target":4,"path":"ignored"}]
+        });
+        let request: Request = serde_json::from_value(data.clone()).unwrap();
+        let forwarded = serde_json::to_value(&request).unwrap();
+        assert!(forwarded["choices"][0].get("path").is_none());
+        assert_eq!(forwarded["choices"][0]["target"], 4);
+        data["choices"][0]["target"] = "../other".into();
+        assert!(serde_json::from_value::<Request>(data).is_err());
+    }
+
+    #[test]
     fn queued_writes_guard_close_until_the_last_job_exits() {
         let desktop = Desktop::default();
         let preview = desktop.engine.lock().unwrap();
@@ -532,6 +675,8 @@ mod tests {
             op: "add".into(),
             ids: vec![0],
             tag: "alpha".into(),
+            plan_id: None,
+            delta: true,
         };
         let first = desktop.reserve_write(&draft).unwrap();
         let second = desktop.reserve_write(&draft).unwrap();
@@ -575,6 +720,12 @@ mod tests {
             folders: false,
             recursive: false,
             refresh: false,
+            metadata: false,
+            background: false,
+            live: false,
+            pinned: vec![],
+            revision: 0,
+            retain: vec![],
         };
         let preview = desktop.engine.lock().unwrap();
         desktop.cancel_scan(8);
@@ -585,6 +736,36 @@ mod tests {
         assert!(!desktop.cancelled(&Request::Startup));
         desktop.cancel_scan(u64::MAX);
         assert!(desktop.cancelled(&scan(9)));
+    }
+
+    #[test]
+    fn large_metadata_index_filters_clean_names_by_exact_tags() {
+        let index = Index {
+            revision: 1,
+            entries: (0..10_000)
+                .map(|id| Entry {
+                    id,
+                    name: format!("file-{id:05}.bin"),
+                    kind: "other".into(),
+                    tags: vec!["Общий".into(), format!("Тег-{}", id % 3_000)],
+                    size: id as u64,
+                    modified: 0.,
+                })
+                .collect(),
+        };
+        let query = Query {
+            revision: 1,
+            include: HashSet::from(["Тег-1".into(), "Общий".into()]),
+            all: true,
+            ..Default::default()
+        };
+        assert_eq!(index.search(query).unwrap(), [1, 3001, 6001, 9001]);
+        let query = Query {
+            revision: 1,
+            exclude: HashSet::from(["Тег-1".into()]),
+            ..Default::default()
+        };
+        assert_eq!(index.search(query).unwrap().len(), 9996);
     }
 
     #[test]

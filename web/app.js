@@ -1,6 +1,12 @@
 import { createGlassModal, setAppearance } from "./vendor/glasskit/index.js";
 import { icon } from "./icons.js";
 import { fitSidebar, initFrame, refreshFrame } from "./frame.js";
+import { Palette, DraftIndex, tagMatches, tagStates, suggestions } from "./sorter.js";
+import { reviewList } from "./review.js";
+import { inspectionDialog, confirmRepairs } from "./recovery.js";
+import { migrationDialog } from "./migration.js";
+import { modeName, modeDescription, switchHint, draftHint, moveWarning, backupHint, restoreSelection, storageDialog } from "./storage.js";
+import { createSequence } from "./sequence.js";
 
 const $ = id => document.getElementById(id);
 const invoke = (cmd, args) => window.__TAURI__.core.invoke(cmd, args);
@@ -8,9 +14,10 @@ const request = (action, args = {}) => invoke("request", {request:{action, revis
 const t = (en, ru) => prefs.language === "ru" ? ru : en;
 const modal = createGlassModal($("dialog"), {dismissOnBackdrop:true});
 const menu = $("menu");
-const prefs = {theme:"dark", language:"en", front:false};
+const prefs = {theme:"dark", language:"en", front:false, metadata:false};
 let scan = {revision:0, rows:[], tags:[], children:[], icons:{}, crumbs:[]};
-let pending = {tags:[], files:[]}, changes = new Map(), staleDrafts = new Set();
+const palette = new Palette(), drafts = new DraftIndex();
+let pending = {tags:[],can_undo:false,can_redo:false}, changes = drafts.visible;
 let folders = false, recursive = false, tiles = false, sorter = false, all = false, showFilters = false;
 let sort = "name", descending = false, busy = false, anchor, focused, searchId = 0;
 // Use the page's start time so a reload cannot reuse an earlier scan's ID.
@@ -62,6 +69,15 @@ function notice(text) {
   $("notice").hidden = false;
   noticeTimer = setTimeout(() => $("notice").hidden = true, 6500);
 }
+function storageNotice(message,metadata) {
+  notice(message);
+  if (metadata===prefs.metadata) return;
+  const text=metadata ? t("Show metadata tags","Показать теги в метаданных") : t("Show name tags","Показать теги в именах");
+  $("notice").append(button(text,event=>{
+    event.stopPropagation();
+    return switchStorage(metadata);
+  },null,"link"));
+}
 function error(reason) {
   const message = String(reason?.message || reason);
   if ($("dialog").open) {
@@ -69,7 +85,8 @@ function error(reason) {
     const problem = node("p","danger",message);
     problem.id = "problem";
     $("body").prepend(problem);
-  } else notice(message);
+  } else if ($("sequence").open) sequence.feedback(message);
+  else notice(message);
 }
 window.addEventListener("unhandledrejection", event => error(event.reason));
 window.addEventListener("error", event => error(event.message));
@@ -83,8 +100,16 @@ function showDialog(title, body, actions = [], cls = "") {
   modal.open();
   $("body").querySelector("input:not([type=checkbox])")?.focus();
 }
-function popup(x, y, controls, kind) {
-  const container = $("dialog").open ? $("dialog") : document.body;
+let menuOrigin;
+function dismissMenu() {
+  const restore=menu.contains(document.activeElement);
+  menu.hidden=true;
+  if (restore) menuOrigin?.focus({preventScroll:true});
+  menuOrigin=null;
+}
+function popup(x, y, controls, kind, origin=document.activeElement) {
+  menuOrigin=origin;
+  const container = $("dialog").open ? $("dialog") : $("sequence").open ? $("sequence") : document.body;
   container.append(menu);
   menu.replaceChildren(...controls);
   menu.classList.toggle("icon-menu", kind === "icons");
@@ -98,7 +123,7 @@ function popup(x, y, controls, kind) {
   menu.scrollTop = 0;
   controls[0]?.focus({preventScroll:true});
 }
-menu.onclick = () => menu.hidden = true;
+menu.onclick = dismissMenu;
 document.addEventListener("pointerdown", e => { if (!menu.contains(e.target)) menu.hidden = true; });
 $("close").onclick = () => modal.close();
 // Once a write has been submitted, block native Esc and backdrop dismissal
@@ -112,6 +137,10 @@ $("dialog").onclose = () => {
   viewerRows = [];
   viewerRow = undefined;
   $("body").replaceChildren();
+  if ($("dialog").matches(".tag-search,.review-dialog")) {
+    if (sequence.active()) sequence.restoreFocus();
+    else if (document.activeElement===document.body) view.focus({preventScroll:true});
+  }
 };
 $("notice").onclick = () => $("notice").hidden = true;
 
@@ -128,6 +157,21 @@ function appearance() {
   $("theme").replaceChildren(icon(prefs.theme === "dark" ? "sun" : "moon"));
   label($("open"), $("open").textContent);
   label($("edit"), $("edit").textContent);
+  $("resumeMigration").hidden = !scan.pending_migration;
+  const active=modeName(prefs.metadata,t);
+  $("storage").querySelector("span").textContent=active;
+  label($("storage"),t("Tag storage","Хранение тегов")+" · "+active+" · "+t("Switch mode","Сменить режим")+" (Ctrl+M)");
+  const check=$("checkMetadata"), report=scan.metadata_check;
+  check.hidden=!prefs.metadata || !report;
+  if (!check.hidden) {
+    const issues=report.issues+report.unavailable;
+    const hint=issues ? t("Check metadata · Needs attention","Проверка метаданных · Требуют внимания")+" "+issues :
+      t("Check metadata in this folder","Проверить метаданные в этой папке");
+    label(check,hint);
+    check.classList.toggle("attention",!!issues);
+    check.replaceChildren(icon(issues ? "warning" : "search"),
+      issues ? String(issues) : node("span","",t("Check","Проверить")));
+  }
   refreshFrame();
   $("search").placeholder = folders ? t("Search folders","Поиск папок") : t("Search files","Поиск файлов");
 }
@@ -166,6 +210,22 @@ $("settings").onclick = () => {
   gaps.prepend(through);
   floating.onchange = () => through.disabled = !floating.checked;
   floating.onchange();
+  const storage = node("select","gk-input");
+  storage.id = "tagStorage";
+  storage.add(new Option(modeName(false,t),"names"));
+  storage.add(new Option(modeName(true,t),"metadata"));
+  storage.value = prefs.metadata ? "metadata" : "names";
+  storage.disabled = !!(busy || writing || reviewing || draftJobs || drafts.files.size);
+  const storageLabel = node("label","",t("Tag storage","Хранение тегов"));
+  storageLabel.htmlFor = storage.id;
+  const help = node("small","storage-help");
+  storage.onchange = () => {
+    help.textContent = modeDescription(storage.value==="metadata",t)+" "+(drafts.files.size ? draftHint(t) : switchHint(t));
+    if (storage.value==="metadata") help.append(moveWarning(node,t));
+  };
+  storage.onchange();
+  const storageGroup = node("div","storage-group");
+  storageGroup.append(storageLabel,storage,help);
   const front = node("input");
   front.type = "checkbox";
   front.checked = prefs.front;
@@ -180,9 +240,11 @@ $("settings").onclick = () => {
   version.append(button(t("Check for updates","Проверить обновления"), () => showUpdates(openSettings),"refresh","gk-button"));
   const openSettings = () => showDialog(t("Settings","Настройки"), [
     node("label","",t("Language","Язык")), language, node("label","",t("Glass quality","Качество стекла")), quality,
-    panels, gaps, row,
+    panels, gaps, storageGroup, row,
     version, onLaunch,
   ], [primary(t("Save","Сохранить"), async () => {
+    const metadata=storage.value==="metadata";
+    const changeMode=!storage.disabled && metadata!==prefs.metadata;
     Object.assign(prefs,{language:language.value, front:front.checked, quality:quality.value});
     localStorage.setItem("quality", quality.value);
     localStorage.setItem("background", floating.checked ? "desktop" : "lake");
@@ -190,9 +252,20 @@ $("settings").onclick = () => {
     localStorage.setItem("autoUpdates", auto.checked ? "on" : "off");
     modal.close();
     await save();
+    if (changeMode) await switchStorage(metadata);
   })]);
   openSettings();
 };
+function switchStorage(metadata) {
+  if (metadata===prefs.metadata || busy || writing || reviewing || draftJobs) return;
+  if (drafts.files.size) return notice(draftHint(t));
+  return navigate(scan.path || prefs.path,{metadata});
+}
+$("storage").onclick = () => storageDialog({
+  metadata:prefs.metadata,front:prefs.front,draftCount:drafts.files.size,filtered:include.size || exclude.size,
+  choose:metadata=>{ modal.close(); return switchStorage(metadata); },
+  reviewDraft:()=>review("draft"),
+},{node,button,showDialog,t});
 
 let checking, available, transfer, checkedForUpdates = false;
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -252,7 +325,7 @@ async function showUpdates(back, release) {
     status.textContent = t("Updates can only be installed in the packaged app.","Установка доступна только в собранном приложении.");
     return;
   }
-  if (pending.files.length) {
+  if (drafts.files.size) {
     status.textContent = t("Apply or discard pending tags before updating.","Перед обновлением примените или сбросьте изменения тегов.");
     return;
   }
@@ -323,6 +396,8 @@ function relocateFolders(moves) {
     return path;
   }
   history=history.map(moved);
+  if (scan.path) scan.path=moved(scan.path);
+  const pages=palette.pages;
   for (const [path,page] of [...pages]) {
     const target=moved(path);
     if (target!==path) {
@@ -378,6 +453,9 @@ async function navigate(path, options = {}) {
   if (!path || busy || writing) return;
   const nextFolders = options.folders ?? folders;
   const nextRecursive = options.recursive ?? recursive;
+  const metadata = options.metadata ?? prefs.metadata;
+  const switched = metadata !== prefs.metadata;
+  if ($("notice").querySelector("button")) $("notice").hidden=true;
   busy = true;
   cancelRequested = false;
   menu.hidden = true;
@@ -386,7 +464,7 @@ async function navigate(path, options = {}) {
   // if this scan is cancelled. An accepted scan starts its own search below.
   closeRing();
   navigation();
-  $("status").textContent = t("Scanning…","Сканирование…");
+  $("status").textContent = switched ? t("Switching…","Смена режима…") : t("Scanning…","Сканирование…");
   $("viewport").inert = $("details").inert = $("reveal").inert = true;
   status();
   try {
@@ -395,7 +473,9 @@ async function navigate(path, options = {}) {
     let next, target = options.position;
     const step = target === undefined ? 0 : Math.sign(target-position);
     while (!cancelRequested) {
-      next = await request("scan", {scan_id, path, recursive:nextRecursive, folders:nextFolders, refresh:!!options.refresh});
+      next = await request("scan", {scan_id, path, metadata, recursive:nextRecursive, folders:nextFolders,
+        background:metadata,live:!!options.live,refresh:!!options.refresh,
+        pinned:palette.pins,retain:switched || options.live ? [...selection] : []});
       if (!next) return;
       if (!next.unavailable) break;
       const message = t("Folder unavailable: ","Папка недоступна: ")+path;
@@ -415,39 +495,132 @@ async function navigate(path, options = {}) {
     folders = nextFolders;
     recursive = nextRecursive;
     if (folders) sorter = false;
+    if (reset || switched) {
+      include.clear(); exclude.clear(); folded.clear();
+    }
     if (reset) {
-      include.clear(); exclude.clear(); types.clear(); folded.clear();
+      types.clear();
       $("search").value = "";
     }
-    selection.clear();
-    anchor = focused = undefined;
+    if ((switched || options.live) && !reset) {
+      ({selection,anchor,focused}=restoreSelection(next.retained,selection,anchor,focused));
+    } else {
+      selection.clear();
+      anchor = focused = undefined;
+    }
     if (target !== undefined) position = target;
     else if (history[position] !== next.path) {
       history.splice(position+1);
       position = history.push(next.path)-1;
     }
+    const emptyMode = switched && !reset && scan.tags.length && !next.tags.length;
     scan = next;
-    staleDrafts = new Set(next.stale_drafts);
-    indexChanges();
+    if (switched) {
+      prefs.metadata = metadata;
+      pending.can_undo = pending.can_redo = false;
+      if (emptyMode && next.background) next.emptyHint=true;
+      else if (emptyMode && !next.warnings.length)
+        storageNotice(t("No tags found in this mode.","В этом режиме тегов не найдено."),!metadata);
+      try { localStorage.setItem("tagStorage",metadata ? "metadata" : "names"); }
+      catch { notice(t("Could not save the storage preference.","Не удалось запомнить режим хранения.")); }
+    }
+    drafts.rescan(next.stale_drafts);
+    changes=drafts.visible;
     warnings = [...prefs.warnings,...scan.warnings];
     $("warning").hidden = !warnings.length;
     if (warnings.length) notice(warnings.join("\n"));
     $("warning").textContent = "⚠ " + warnings.length;
+    label($("warning"),t("Show warnings","Показать предупреждения")+" · "+warnings.length);
     thumbnails.clear();
     results = [];
     appearance();
     filters();
-    await search(reset);
+    await search(reset || switched);
+    if (switched) scrollToFocus();
+    scheduleMetadata(scan, 200);
   } finally {
     busy = false;
     $("refresh").disabled = false;
     $("viewport").inert = $("details").inert = $("reveal").inert = false;
     navigation();
     status();
+    if (switched && document.activeElement===document.body) $("storage").focus({preventScroll:true});
     loadTiles();
   }
 }
-$("warning").onclick = () => notice(warnings.join("\n"));
+let metadataTimer;
+function scheduleMetadata(source, ms) {
+  if (source!==scan) return;
+  clearTimeout(metadataTimer);
+  if (source.background && ms)
+    metadataTimer=setTimeout(()=>updateMetadata(source),ms);
+}
+function pauseMetadata() {
+  return document.hidden || busy || writing || reviewing || draftJobs || drag || !menu.hidden ||
+    $("dialog").open || sequence.active();
+}
+async function updateMetadata(source) {
+  if (source!==scan || source.stale) return;
+  if (pauseMetadata()) return scheduleMetadata(source,700);
+  try {
+    const part=await request("metadata_step",{revision:source.revision});
+    if (source!==scan || source.stale) return;
+    if (part.refresh) {
+      if (pauseMetadata() || drafts.files.size) return scheduleMetadata(source,1200);
+      return await navigate(source.path,{live:true});
+    }
+    if (part.warnings.length && warnings.length<8) {
+      warnings.push(...part.warnings.slice(0,8-warnings.length));
+      $("warning").hidden=false;
+      $("warning").textContent="⚠ "+warnings.length;
+      label($("warning"),t("Show warnings","Показать предупреждения")+" · "+warnings.length);
+    }
+    if (part.metadata_check && (!source.metadata_check ||
+        source.metadata_check.issues!==part.metadata_check.issues ||
+        source.metadata_check.unavailable!==part.metadata_check.unavailable)) {
+      source.metadata_check=part.metadata_check;
+      appearance();
+    }
+    if (part.updates.length) {
+      for (const {id,tags} of part.updates) {
+        source.rows[id].tags=tags;
+        if (selection.has(id)) source.updateDetails=true;
+      }
+      Object.assign(source.icons,part.icons);
+      source.redraw=true;
+    }
+    if (part.loaded && !source.loaded) {
+      source.loaded=true;
+      source.redraw=true;
+      appearance();
+    }
+    if (source.redraw && !pauseMetadata() && (source.loaded || performance.now()-(source.lastPaint||0)>450)) {
+      source.redraw=false;
+      source.lastPaint=performance.now();
+      counted=paletteCache=undefined;
+      source.tags=[...new Set(source.rows.flatMap(row=>row.tags))].sort((a,b)=>a.localeCompare(b));
+      filters();
+      if (include.size || exclude.size) await search(false);
+      else {
+        layout();
+        status();
+        if (source.updateDetails) details();
+      }
+      source.updateDetails=false;
+      if (source===scan && source.loaded && source.emptyHint && !source.tags.length && !warnings.length)
+        storageNotice(t("No tags found in this mode.","В этом режиме тегов не найдено."),false);
+    }
+    scheduleMetadata(source,source.redraw && !part.delay ? 500 : part.delay);
+  } catch (reason) {
+    if (source===scan && !source.stale && !busy) error(reason);
+    else if (busy) scheduleMetadata(source,700);
+  }
+}
+$("warning").onclick = () => {
+  $("notice").hidden=true;
+  showDialog(t("Warnings","Предупреждения"),warnings.map(message=>node("p","",message)),
+    [button(t("Close","Закрыть"),()=>modal.close())],"wide scan-warnings");
+};
 $("open").onclick = async () => navigate(await invoke("pick_folder"));
 $("back").onclick = () => navigate(history[position-1],{position:position-1});
 $("forward").onclick = () => navigate(history[position+1],{position:position+1});
@@ -510,6 +683,10 @@ async function search(reset = true) {
     all, text:$("search").value, sort, descending,
   }});
   if (serial !== searchId) return;
+  if (sequence.active()) {
+    if ($("dialog").open) modal.close();
+    sequence.close();
+  }
   results = ids;
   const visible = new Set(ids);
   const kept = new Set([...selection].filter(id => visible.has(id)));
@@ -543,6 +720,7 @@ function tagIcon(tag) {
 }
 function badge(tag) {
   const b = node("span","badge", "");
+  b.dataset.tag=tag;
   b.style.setProperty("--tone",tone(tag));
   b.append(tagIcon(tag),node("span","ellipsis",tag));
   b.title = tag;
@@ -557,10 +735,10 @@ function chooseIcon(tag,e) {
       for (const chip of document.querySelectorAll("[data-tag]")) {
         if (chip.dataset.tag===tag) chip.querySelector("em")?.replaceWith(tagIcon(tag));
       }
-      filters(); render(); details();
+      filters(); render(); details(); sequence.refresh();
       if (!$("ring").hidden) drawRing();
     })
-  ), "icons");
+  ), "icons",e.target.closest("button") || e.currentTarget.querySelector("button"));
 }
 function chip(tag,state,click,negative,count) {
   const box = node("span","chip " + state);
@@ -614,11 +792,6 @@ function textField(hint, value="") {
   el.placeholder=hint;
   el.value=value;
   return el;
-}
-function tagMatches(tag, text) {
-  // Match the native filename index even at a Greek word boundary.
-  const key = s => s.toLowerCase().replaceAll("ς","σ");
-  return key(tag).includes(key(text));
 }
 function showTagList() {
   const tags = [...new Set([...include,...exclude,...scan.tags])];
@@ -818,13 +991,27 @@ function scrollToFocus() {
 }
 function status() {
   const count = selection.size;
-  if (!busy) $("status").textContent = t("Showing ","Показано ") + results.length + t(" of "," из ") + scan.rows.length +
-    (count ? t("   ·   Selected ","   ·   Выбрано ") + count : "");
-  $("edit").disabled = $("more").disabled = !count || busy;
+  if (!busy) {
+    const full=t("Showing ","Показано ") + results.length + t(" of "," из ") + scan.rows.length +
+      (count ? t("   ·   Selected ","   ·   Выбрано ") + count : "") +
+      (scan.background && !scan.loaded ? t("   ·   Loading tags…","   ·   Загрузка тегов…") : "");
+    const compact=node("span","compact-count",results.length+"/"+scan.rows.length+(count ? " · ✓"+count : ""));
+    compact.title=full;
+    $("status").replaceChildren(node("span","full-count",full),compact);
+  }
+  $("more").disabled = !count || busy;
+  $("edit").disabled = !count || busy || draftJobs>0;
   $("pick").disabled = !count || busy;
   $("types").disabled = $("allTags").disabled = busy;
   $("apply").disabled = busy || writing || reviewing || draftJobs>0;
-  $("undo").disabled = busy || writing || reviewing;
+  $("storage").disabled = busy || writing || reviewing || draftJobs>0;
+  $("checkMetadata").disabled = busy || writing || reviewing || draftJobs>0 || !!scan.stale;
+  $("resumeMigration").disabled = busy || writing || reviewing || draftJobs>0 || !!scan.stale;
+  if (!busy && reviewingMigration) $("status").textContent=t("Checking saved operation…","Проверка операции…");
+  $("undo").disabled = busy || writing || reviewing || !(pending.can_undo || draftJobs);
+  $("redo").disabled = busy || writing || reviewing || !pending.can_redo;
+  $("startSequence").disabled = busy || !results.length || writing || reviewing || !groups.some(g=>!folded.has(g.i));
+  updateHint();
   for (const el of view.querySelectorAll("[data-id]"))
     el.setAttribute("aria-selected",selection.has(Number(el.dataset.id)));
   if (focused !== undefined) view.setAttribute("aria-activedescendant","item-"+focused);
@@ -901,8 +1088,9 @@ function details() {
   field(t("Location","Папка"),row.path.slice(0,-row.name.length));
   target.replaceChildren(art,node("h3","",row.name));
   if (row.tags.length) target.append(tags);
-  const extra=changes.get(row.path);
-  if (extra) target.append(node("p","pending",extra.name));
+  const additions=node("div","draft-details");
+  target.append(additions);
+  draftDetails(row,additions);
   target.append(info);
   $("reveal").hidden = false;
   $("reveal").onclick = () => shell(row,true);
@@ -935,10 +1123,10 @@ async function loadViewerFrame(row, art) {
     while (nextFrame) {
       const {row,art}=nextFrame;
       nextFrame=null;
-      if (!art.isConnected || !$("dialog").open) break;
+      if (!art.isConnected || !art.closest("dialog[open]")) continue;
       try {
         const data=await request("preview",{id:row.id,size:"full"});
-        if (art.isConnected && $("dialog").open) art.replaceChildren(picture(data.url,row.name));
+        if (art.isConnected && art.closest("dialog[open]")) art.replaceChildren(picture(data.url,row.name));
       } catch (e) { if (art.isConnected) art.textContent=String(e); }
     }
   } finally { loadingFrame=false; }
@@ -969,6 +1157,8 @@ function actions(x,y) {
   if (!selection.size || busy) return;
   const rows=[...selection].map(id=>scan.rows[id]);
   const list=[button(t("Edit tags","Изменить теги"),editTags,"tag")];
+  list.push(button(t("Move tags to metadata…","Перенести теги в метаданные…"),()=>review("to_metadata"),"down"),
+    button(t("Move tags to names…","Перенести теги в имена…"),()=>review("to_names"),"up"));
   if (rows.length===1) {
     const row=rows[0];
     list.unshift(button(t("Open","Открыть"),()=>openRow(row),"open"));
@@ -1005,13 +1195,15 @@ async function removeItems() {
     writeAndRefresh("delete",{delete_id:plan.delete_id,revision:source.revision}),
     "trash","gk-button danger")]);
 }
-async function writeAndRefresh(action,args) {
+async function writeAndRefresh(action,args,operation) {
   if (writing || busy) return;
   writing=true;
-  const controls=[...$("dialog").querySelectorAll("button:enabled,input:enabled")];
+  const controls=[...$("dialog").querySelectorAll("button:enabled,input:enabled,select:enabled")];
   const title=$("dialogTitle").textContent;
-  $("dialogTitle").textContent=action==="delete" ? t("Moving to Recycle Bin…","Перемещение в корзину…")
-    : t("Renaming…","Переименование…");
+  $("dialogTitle").textContent=action==="resolve_migration" ?
+    (args.goal==="before" ? t("Rolling back…","Откат изменений…") : t("Resuming migration…","Продолжение переноса…"))
+    : action==="delete" ? t("Moving to Recycle Bin…","Перемещение в корзину…")
+    : operation==="rename" ? t("Renaming…","Переименование…") : t("Saving tags…","Сохранение тегов…");
   for (const el of controls) el.disabled=true;
   let result;
   try {
@@ -1041,11 +1233,74 @@ async function writeAndRefresh(action,args) {
       await navigate(scan.path);
       if (!scan.stale) view.scrollTop=scrollTop;
       if (result?.rollback_error) notice(result.rollback_error);
+      else if (action==="resolve_migration" && args.goal==="before")
+        notice(t("Original names and tags restored","Исходные имена и теги восстановлены"));
+      else if (operation==="repair") notice(t("Updated metadata entries","Обновлено записей")+" · "+args.checked.length);
+      else if (operation==="to_metadata" || operation==="to_names") {
+        const metadata=operation==="to_metadata";
+        const message=metadata ? t("Moved to metadata","Перенесено в метаданные") : t("Moved to names","Перенесено в имена");
+        storageNotice(message+(args.checked ? " · "+args.checked.length : ""),metadata);
+      }
     }
   }
 }
+let reviewingMigration=false;
+async function reviewMigration() {
+  if (busy || writing || reviewing || draftJobs || scan.stale) return;
+  if (drafts.files.size) return notice(t("Apply or discard the draft first.","Сначала примените или сбросьте черновик."));
+  const source=scan, version=dialogVersion, open=$("dialog").open;
+  reviewing=reviewingMigration=true;
+  status();
+  let report;
+  try { report=await request("review_migration"); }
+  finally { reviewing=reviewingMigration=false; status(); }
+  if (source!==scan || version!==dialogVersion || busy || open!==$("dialog").open) return;
+  if (!report) {
+    if (open) modal.close();
+    await navigate(scan.path);
+    return;
+  }
+  migrationDialog(report,goal=>writeAndRefresh("resolve_migration",{
+    revision:source.revision,plan_id:report.plan_id,goal
+  },report.direction),reviewMigration,{node,button,primary,showDialog,close:()=>modal.close(),t});
+}
+$("resumeMigration").onclick=reviewMigration;
+async function checkMetadata() {
+  if (busy || writing || reviewing || draftJobs || !prefs.metadata || scan.stale) return;
+  if (drafts.files.size) return notice(t("Apply or discard the draft before checking metadata.",
+    "Перед проверкой метаданных примените или сбросьте черновик."));
+  const source=scan;
+  const ui={node,button,primary,label,t,showDialog,close:()=>modal.close()};
+  const run=async(action,args={})=>{
+    if (busy || writing || reviewing || scan!==source) return;
+    const version=dialogVersion, open=$("dialog").open;
+    const locked=open ? [...$("dialog").querySelectorAll("#body select:enabled,#body button:enabled,#actions button:enabled")] : [];
+    reviewing=true;
+    status();
+    try {
+      for (const el of locked) el.disabled=true;
+      const result=await request(action,args);
+      if (!busy && scan===source && version===dialogVersion && open===$("dialog").open) return result;
+    } finally {
+      for (const el of locked) el.disabled=false;
+      reviewing=false;
+      status();
+    }
+  };
+  const report=await run("check_metadata");
+  if (!report) return;
+  if (!report.rows.length) return notice(t("No metadata issues in this folder.","В этой папке проблем с метаданными нет."));
+  inspectionDialog(report,source.path,async choices=>{
+    const plan=await run("prepare_repair",{check_id:report.check_id,choices});
+    if (plan) confirmRepairs(plan,checked=>writeAndRefresh("commit",{
+      revision:source.revision, plan_id:plan.plan_id, checked
+    },"repair"),ui);
+  },ui);
+}
+$("checkMetadata").onclick=checkMetadata;
 function editTags() {
-  if (!selection.size || busy) return;
+  if (!selection.size || busy || draftJobs) return;
+  if (!folders && [...selection].some(id=>drafts.files.has(scan.rows[id].path))) return searchTags(true);
   const count=new Map();
   for (const id of selection) for (const tag of new Set(scan.rows[id].tags)) count.set(tag,(count.get(tag)||0)+1);
   const add=new Set(), remove=new Set();
@@ -1076,13 +1331,13 @@ function editTags() {
   input.onkeydown=e=>{if(e.key==="Enter") insert();};
   row.append(input,button(t("Add","Добавить"),insert,"plus","gk-button"));
   redraw();
-  showDialog(t("Edit tags","Изменить теги")+" · "+selection.size,[row,list],[
+  showDialog(t("Edit tags","Изменить теги")+" · "+selection.size+" · "+modeName(prefs.metadata,t),[row,list],[
     primary(t("Review changes","Проверить изменения"),()=>{
       insert(); return review("tags",{add:[...add],remove:[...remove]});
     }),
   ],"tag-editor");
 }
-async function review(mode, options={}) {
+async function review(mode, options={}, selectedPaths=null) {
   if (reviewing || writing || busy) return;
   const source=scan, version=dialogVersion, wasOpen=$("dialog").open;
   const controlsToLock=wasOpen ? [...$("dialog").querySelectorAll("#body input:enabled, #body button:enabled, #actions button:enabled")] : [];
@@ -1098,79 +1353,175 @@ async function review(mode, options={}) {
     status();
   }
   if (scan!==source || busy || version!==dialogVersion || wasOpen!==$("dialog").open) return;
-  const {plan_id,rows:plan}=response;
-  if (!plan.length) { modal.close(); notice(t("No changes","Нет изменений")); return; }
-  const list=node("div","review");
+  const {plan_id,rows:plan,operation="rename"}=response;
+  if (!plan.length) {
+    modal.close();
+    notice(operation==="to_metadata" ? t("No tags in the selected names","В выбранных именах нет тегов") :
+      operation==="to_names" ? t("No tags in the selected metadata","В метаданных выбранных элементов нет тегов") :
+      t("No changes","Нет изменений"));
+    return;
+  }
   const checked=new Set();
+  const selected=()=>new Set([...checked].map(i=>plan[i].path));
   const confirm=primary("",async ()=>{
     try {
-      await writeAndRefresh("commit",{revision:source.revision,plan_id,checked:[...checked]});
+      await writeAndRefresh("commit",{revision:source.revision,plan_id,checked:[...checked]},operation);
     } finally { refresh(); }
   });
-  const refresh=()=>{
-    confirm.disabled=writing || !checked.size;
-    confirm.textContent=t("Rename","Переименовать")+" ("+checked.size+")";
+  const drop=async ids=>{
+    if (draftJobs || !ids.length) return;
+    const version=dialogVersion;
+    const controls=[...$("dialog").querySelectorAll("button:enabled,input:enabled")];
+    for (const el of controls) el.disabled=true;
+    try { await draft("drop","",{ids,plan_id}); }
+    finally { for (const el of controls) el.disabled=false; }
+    if (!$("dialog").open || version!==dialogVersion) return;
+    if (!drafts.files.size) modal.close();
+    else await review("draft",{},selected());
   };
-  plan.forEach(({path,name,error},index)=>{
-    const row=node("label");
-    const check=node("input");
-    check.type="checkbox"; check.checked=!error; check.disabled=!!error;
-    if (!error) checked.add(index);
-    check.onchange=()=>{ if(!checked.delete(index)) checked.add(index); refresh(); };
-    const text=node("div",error?"danger":"",error||name);
-    text.prepend(node("small","",path));
-    row.append(check,text); list.append(row);
-  });
-  refresh();
+  const {body,refresh}=reviewList({plan,folder:scan.path,files:mode==="draft"?drafts.files:null,
+    checked,selectedPaths,confirm,drop,operation,ui:sorterUI});
   const controls=[button(t("Cancel","Отмена"),()=>modal.close()),confirm];
   if (mode==="draft") controls.unshift(button(t("Discard draft","Сбросить черновик"),()=>{
     showDialog(t("Discard all pending tags?","Сбросить все изменения тегов?"),[],[
-      button(t("Cancel","Отмена"),()=>modal.close()),button(t("Discard","Сбросить"),async()=>{
+      button(t("Cancel","Отмена"),()=>review("draft",{},selected())),button(t("Discard","Сбросить"),async()=>{
         await draft("discard");modal.close();
       },"trash","gk-button danger"),
     ]);
   },null,"danger"));
-  showDialog(t("Review changes","Проверка изменений"),[list],controls,"wide");
+  const title = operation==="to_metadata" ? t("Move tags to metadata","Перенос тегов в метаданные") :
+    operation==="to_names" ? t("Move tags to names","Перенос тегов в имена") :
+    operation==="metadata" ? t("Tags in metadata","Теги в метаданных") : t("Review changes","Проверка изменений");
+  showDialog(title,body,controls,"wide review-dialog");
 }
 
-function draftBar() {
-  const n=pending.files.length;
-  $("draft").hidden=!sorter && !n;
-  $("pick").hidden=!sorter;
-  $("undo").hidden=$("apply").hidden=!n;
-  $("apply").textContent=t("Apply","Применить")+" ("+n+")";
-  $("hint").textContent=n ? t("Pending files: ","В черновике: ")+n : t("Drag files to tags or press T","Потяните файл к тегу или нажмите T");
-}
-function indexChanges() {
-  changes=new Map(pending.files.map(file=>[file.path,file]));
-  for (const path of staleDrafts) {
-    // Keep the conflict in Apply/Undo, but hide its tags on the replacement.
-    // Once undone/discarded, a new draft at this path belongs to the current row.
-    if (!changes.delete(path)) staleDrafts.delete(path);
+const sorterUI={node,button,label,t};
+let draftJobs=0, draftQueue=Promise.resolve(), feedbackTimer;
+let paletteCache;
+const hasAvailableTags=()=>scan.tags.length || pending.tags.length || palette.pins.length;
+function orderedTags() {
+  if (!scan.path || scan.stale || folders) return [];
+  if (paletteCache?.scan!==scan || paletteCache?.session!==pending.tags || paletteCache?.pins!==palette.pins) {
+    paletteCache={scan,session:pending.tags,pins:palette.pins,list:palette.order(scan.path,scan.tags,pending.tags)};
   }
+  return paletteCache.list;
+}
+function updateHint() {
+  const n=drafts.files.size;
+  if (!sorter && !n) {
+    $("hint").textContent=t("Draft is empty","Черновик пуст");
+    return;
+  }
+  const folders=drafts.folders.size;
+  const hint=n ? folders===1 && drafts.folders.has(scan.path) ?
+    t("In draft · ","В черновике · ")+n :
+    t("Here ","Здесь ")+(drafts.folders.get(scan.path)||0)+t(" · Total "," · Всего ")+n+
+    t(" · Folders "," · Папок ")+folders :
+    !selection.size ? t("Select files to tag","Выберите файлы для разметки") :
+    !hasAvailableTags() ? t("Create your first tag","Создайте первый тег") :
+    t("Drag or press T · Review before saving","Потяните файл или нажмите T · Запись после проверки");
+  $("hint").textContent=hint;
+  $("hint").title=hint;
+}
+function draftBar() {
+  const n=drafts.files.size;
+  const hasHistory=pending.can_undo || pending.can_redo;
+  $("draft").hidden=!sorter && !n && !hasHistory;
+  $("startSequence").hidden=$("pick").hidden=!sorter;
+  label($("startSequence"),t("One by one (S)","По одному (S)"));
+  const pickText=!sorter || hasAvailableTags() ? t("Tags (T)","Теги (T)") : t("Create tag (T)","Создать тег (T)");
+  $("pick").querySelector("span").textContent=pickText;
+  label($("pick"),pickText);
+  $("showFilters").querySelector("span").textContent=include.size+exclude.size+types.size || "";
+  $("undo").hidden=$("redo").hidden=!hasHistory;
+  $("apply").hidden=!n;
+  $("apply").textContent=t("Review","Проверить")+" ("+n+")";
+  updateHint();
+}
+function extraChip(tag,remove) {
+  const el=badge(tag);
+  el.classList.add("added");
+  el.prepend(node("span","","+"));
+  el.append(label(button("",remove,"close"),t("Remove from draft","Убрать из черновика")+" · "+tag));
+  return el;
+}
+function fileChips(row) {
+  return [...row.tags.map(badge),...(changes.get(row.path)?.tags||[]).map(tag=>
+    extraChip(tag,()=>draft("remove",tag,{ids:[row.id]})))];
+}
+function draftDetails(row,target) {
+  const extra=changes.get(row.path);
+  target.hidden=!extra;
+  target.replaceChildren();
+  if (!extra) return;
+  const chips=node("div","chips");
+  chips.append(...extra.tags.map(tag=>extraChip(tag,()=>draft("remove",tag,{ids:[row.id]}))));
+  target.append(chips,node("p","pending",extra.name ?? t("Save in metadata","Запись в метаданные")));
 }
 function setPending(data) {
-  pending=data;
+  // Most edits reuse a tag. Keep the page cache when its inputs did not change.
+  const next=data.tags||[];
+  const same=next.length===pending.tags.length && next.every((tag,i)=>tag===pending.tags[i]);
+  pending={tags:same?pending.tags:next,can_undo:data.can_undo,can_redo:data.can_redo};
   if (data.icons) scan.icons={...scan.icons,...data.icons};
-  indexChanges();
-  draftBar(); render(); details();
+  drafts.update(data);
+  draftBar();
+  if (sequence.active()) sequence.refresh();
+  else {
+    render();
+    // Preserve the decoded preview, scroll and focus while only tags change.
+    const target=$("details").querySelector(".draft-details");
+    if (target && selection.size===1) draftDetails(scan.rows[[...selection][0]],target);
+  }
 }
-let draftJobs=0, draftQueue=Promise.resolve();
-async function draft(op,tag="") {
-  // A quick Ctrl+Z can arrive before the first addition has been acknowledged.
-  // Snapshot IDs now and serialize edits so an undo cannot overtake an add.
-  const args={op,ids:[...selection],tag,revision:scan.revision};
+function feedback(message) {
+  if ($("dialog").open) {
+    const el=$("dialog").querySelector(".tag-feedback");
+    if (el) el.textContent=message;
+    return;
+  }
+  if (sequence.active()) { sequence.feedback(message);return; }
+  clearTimeout(feedbackTimer);
+  $("feedback").textContent=message;
+  $("feedback").hidden=false;
+  feedbackTimer=setTimeout(()=>$("feedback").hidden=true,1900);
+}
+function assignmentMessage(data,tag,count) {
+  if (data.removed) return t("Removed from draft","Убрано из черновика")+" · "+(count===1?tag:data.affected);
+  if (!data.affected) return t("Already tagged","Тег уже назначен")+" · "+tag;
+  if (count===1) return t("Added","Добавлено")+" · "+tag;
+  const kept=count-data.affected;
+  return t("Added ","Добавлено ")+data.affected+(kept?t(" · Already tagged "," · Уже было у ")+kept:"");
+}
+function draft(op,tag="",options={}) {
+  const args={op,ids:[...selection],tag,revision:scan.revision,delta:true,...options};
   ++draftJobs;
   status();
   const run=async()=>{
-    try { setPending(await request("draft",args)); }
-    finally { --draftJobs; status(); }
+    try {
+      const data=await request("draft",args);
+      setPending(data);
+      const n=data.affected;
+      if (op==="add" || op==="toggle" || op==="remove") {
+        feedback(assignmentMessage(data,tag,args.ids.length));
+      } else if (op==="undo" || op==="redo") {
+        feedback((op==="undo"?t("Undone","Отменено"):t("Redone","Повторено"))+" · "+n);
+      }
+      return data;
+    } finally { --draftJobs; status(); }
   };
   const job=draftQueue.then(run);
-  draftQueue=job.catch(()=>{}); // A rejected request must not poison later edits.
+  draftQueue=job.catch(()=>{});
   return job;
 }
-$("undo").onclick=()=>draft("undo");
+async function historyStep(op) {
+  if (reviewing || writing || busy || drag) return;
+  const result=await draft(op);
+  if (!ring.hidden) drawRing();
+  return result;
+}
+$("undo").onclick=()=>historyStep("undo");
+$("redo").onclick=()=>historyStep("redo");
 $("apply").onclick=()=>review("draft");
 $("showFilters").onclick=()=>{showFilters=!showFilters;filters();};
 $("sorter").onclick=()=>{
@@ -1179,129 +1530,330 @@ $("sorter").onclick=()=>{
   sorter=!sorter; showFilters=false; closeRing(); filters(); status(); view.focus();
 };
 $("pick").onclick=()=>openRing();
-const pages=new Map();
 const ring=$("ring");
 let drag=null, ringTags=[], page=0, hot;
+const selectedRows=()=>[...selection].map(id=>scan.rows[id]);
+const selectedStates=()=>tagStates(selectedRows(),changes);
+function slotState(tag,states) {
+  const {saved=0,added=0}=states.get(tag)||{};
+  const count=saved+added;
+  const all=count===selection.size;
+  const state=!count ? "" : !all ? count+" / "+selection.size : added ? t("Draft","Черновик") : t("Saved","Записано");
+  return {saved,added,count,all,state};
+}
+function slotButton(tag,i,action,states=selectedStates()) {
+  const {count,all,added,state}=slotState(tag,states);
+  const b=button("",action,null,"tag-slot");
+  b.style.setProperty("--tone",tone(tag));
+  b.dataset.tag=tag;
+  label(b,(i+1)+" · "+tag+(state?" · "+state:""));
+  b.setAttribute("aria-keyshortcuts",String(i+1));
+  b.setAttribute("aria-pressed",count && !all?"mixed":String(all));
+  b.classList.toggle("added",!!added);
+  b.append(node("kbd","",i+1),tagIcon(tag),node("span","slot-label",tag));
+  if (palette.pins.includes(tag)) b.append(icon("pin"));
+  if (count && !all) b.append(node("small","",state));
+  else if (added) b.append(node("small","slot-added","+"));
+  else if (all) b.append(icon("check"));
+  b.oncontextmenu=e=>chooseIcon(tag,e);
+  return b;
+}
+function activePage() {
+  const list=orderedTags();
+  const total=Math.max(1,Math.ceil(list.length/6));
+  const page=Math.min(palette.pages.get(scan.path)||0,total-1);
+  return {tags:list.slice(page*6,page*6+6),page,total};
+}
 function closeRing() {
-  ring.hidden=true;
+  const restore=!ring.hidden && !drag;
+  ring.hidden=$("ringHint").hidden=true;
   drag=hot=null;
   ring.replaceChildren();
+  if (restore && !$("dialog").open && !sequence.active()) view.focus({preventScroll:true});
 }
 function positionRing() {
   const rect=view.getBoundingClientRect();
   const x=drag?.x ?? rect.left+rect.width/2;
   const y=drag?.y ?? rect.top+rect.height/2;
-  ring.style.setProperty("--ring-x", Math.max(268,Math.min(innerWidth-268,x))+"px");
-  ring.style.setProperty("--ring-y", Math.max(220,Math.min(innerHeight-220,y))+"px");
-  // A release after a resize must not apply the previously hovered tag.
+  const cx=Math.max(316,Math.min(innerWidth-316,x));
+  const cy=Math.max(239,Math.min(innerHeight-265,y));
+  for (const el of [ring,$("ringHint")]) {
+    el.style.setProperty("--ring-x",cx+"px");
+    el.style.setProperty("--ring-y",cy+"px");
+  }
   hot?.classList.remove("hot");
   hot=null;
 }
 window.addEventListener("resize",()=>{
-  if (!menu.hidden) menu.hidden=true;
+  if (!menu.hidden) dismissMenu();
   if (!ring.hidden) positionRing();
 });
 function openRing() {
-  if (!sorter || !selection.size || busy) return;
-  ringTags=[...new Set([...scan.tags,...pending.tags])];
+  if (!sorter || !selection.size || busy || sequence.active()) return;
+  ringTags=orderedTags();
   if (!ringTags.length) return searchTags();
-  page=Math.min(pages.get(scan.path)||0,Math.ceil(ringTags.length/6)-1);
+  page=activePage().page;
   positionRing();
+  label(ring,t("Choose tags","Выбор тегов"));
+  ring.removeAttribute("title");
   ring.hidden=false;
   drawRing();
 }
 function turnPage(step) {
   page=Math.max(0,Math.min(Math.ceil(ringTags.length/6)-1,page+step));
-  pages.set(scan.path,page);
+  palette.pages.set(scan.path,page);
   drawRing();
 }
 function drawRing() {
   hot=null;
+  ringTags=orderedTags();
+  if (!ringTags.length) return closeRing();
+  page=activePage().page;
+  const focusedSlot=ring.contains(document.activeElement) ? document.activeElement.dataset.target : null;
+  // A page flip or a tag change does not change the selection behind this ring.
+  const previousArt=ring.querySelector(".art");
   ring.replaceChildren();
   const place=(el,x,y)=>{
-    el.style.left=`calc(var(--ring-x) + ${x}px)`;
-    el.style.top=`calc(var(--ring-y) + ${y}px)`;
+    el.style.left="calc(var(--ring-x) + "+x+"px)";
+    el.style.top="calc(var(--ring-y) + "+y+"px)";
     ring.append(el);
   };
   const tags=ringTags.slice(page*6,page*6+6);
+  const states=selectedStates();
+  const positions=[[0,-140],[216,-72],[216,72],[0,140],[-216,72],[-216,-72]];
+  const art=previousArt || node("div","art gk-glass");
+  const caption=art.querySelector(".ring-caption") || node("div","ring-caption");
+  caption.hidden=true;
   tags.forEach((tag,i)=>{
-    const angle=i*Math.PI/3;
-    const b=button("",()=>pickTag(tag),null,"gk-glass");
+    const b=slotButton(tag,i,()=>pickTag(tag),states);
+    b.classList.add("gk-glass");
     b.dataset.gkMaterial="dense";
     b.dataset.target=String(i);
-    b.append(tagIcon(tag),node("span","ellipsis",tag));
-    if ([...selection].every(id=>scan.rows[id].tags.includes(tag) || changes.get(scan.rows[id].path)?.tags.includes(tag)))
-      b.append(icon("check"));
-    b.oncontextmenu=e=>chooseIcon(tag,e);
-    place(b,198*Math.sin(angle),-123*Math.cos(angle));
+    b.removeAttribute("title");
+    const show=()=>{
+      const {state}=slotState(tag,states);
+      caption.textContent=tag+(state?" · "+state:"");
+      caption.hidden=false;
+    };
+    b.onpointerenter=b.onfocus=show;
+    b.onpointerleave=b.onblur=()=>{caption.hidden=true;};
+    place(b,...positions[i]);
   });
-  const art=node("div","art gk-glass");
-  const row=scan.rows[[...selection][0]];
-  art.append(fileIcon(row));
-  if (selection.size>1) art.append(node("strong","",selection.size));
-  else if (media(row)) {
-    const preview=$("details").querySelector("img");
-    const src=preview?.dataset.path===row.path ? preview.src : thumbnails.get(row.id);
-    if (src) art.replaceChildren(picture(src,row.name));
-    else if (!thumbnails.has(row.id)) loadThumbnail(row).then(url=>{
-      if (url && art.isConnected && scan.rows[row.id]===row) art.replaceChildren(picture(url,row.name));
-    });
+  if (!previousArt) {
+    const row=scan.rows[selection.values().next().value];
+    const content=node("div","ring-image");
+    art.append(content,caption);
+    content.append(fileIcon(row));
+    if (selection.size>1) content.append(node("strong","",selection.size));
+    else if (media(row)) {
+      const preview=$("details").querySelector("img");
+      const src=preview?.dataset.path===row.path ? preview.src : thumbnails.get(row.id);
+      if (src) content.replaceChildren(picture(src,row.name));
+      else if (!thumbnails.has(row.id)) loadThumbnail(row).then(url=>{
+        if (url && art.isConnected && scan.rows[row.id]===row) content.replaceChildren(picture(url,row.name));
+      });
+    }
   }
   place(art,0,0);
-  const b=button(t("All tags","Все теги"),searchTags,"search","gk-glass");
+  const b=button(t("All tags","Все теги")+"  /",()=>searchTags(),"search","gk-glass");
   b.dataset.target="search";
-  place(b,0,185);
+  place(b,0,198);
   if (ringTags.length>6) {
     const nav=node("div","line gk-glass");
-    nav.append(label(button("",()=>turnPage(-1),"left"),t("Previous","Назад")),node("span","",(page+1)+" / "+Math.ceil(ringTags.length/6)),
-      label(button("",()=>turnPage(1),"right"),t("Next","Далее")));
-    place(nav,0,-184);
+    const prev=label(button("",()=>turnPage(-1),"left"),t("Previous","Назад"));
+    const next=label(button("",()=>turnPage(1),"right"),t("Next","Далее"));
+    prev.disabled=!page;
+    next.disabled=(page+1)*6>=ringTags.length;
+    nav.append(prev,node("span","",(page+1)+" / "+Math.ceil(ringTags.length/6)),next);
+    place(nav,0,-198);
   }
+  const hint=$("ringHint");
+  hint.textContent=drag ? t("Wheel for pages · Esc to cancel","Колесо — страницы · Esc — отмена") :
+    t("1–6 tags · ← → pages · / search · Esc close","1–6 теги · ← → страницы · / поиск · Esc закрыть");
+  hint.hidden=false;
+  if (!drag) (ring.querySelector('[data-target="'+focusedSlot+'"]') || ring.querySelector("button")).focus({preventScroll:true});
 }
 async function pickTag(tag) {
   if (!tag) return;
-  await draft("add",tag);
+  await draft("toggle",tag);
   if (!ring.hidden) drawRing();
 }
-function searchTags() {
-  closeRing();
-  const input=textField(t("Find or create a tag","Найти или создать тег"));
-  const list=node("div","chips");
-  let inputVersion=0;
-  async function add(tag,stay=false) {
-    if (!tag) return;
-    const version=dialogVersion;
-    const previous=input.value;
-    if (stay) { input.value="";input.oninput();input.focus(); }
-    const submitted=inputVersion;
-    const active=()=>version===dialogVersion && $("dialog").open && input.isConnected;
-    try {
-      await draft("add",tag);
-    } catch (e) {
-      if (active()) {
-        if (stay && submitted===inputVersion) { input.value=previous;input.oninput(); }
-        error(e);
-      } else notice(e);
-      return;
-    }
-    if (!active()) return;
-    if (!stay) modal.close();
-    else input.oninput(); // Refresh suggestions without disturbing new text or focus.
+const sequence=createSequence($("sequence"),sorterUI,{
+  select(row) {
+    selection=new Set([row.id]);
+    anchor=focused=row.id;
+    status();
+  },
+  preview(row,art) {
+    if (media(row)) {
+      art.textContent=t("Loading…","Загрузка…");
+      loadViewerFrame(row,art);
+    } else art.append(fileIcon(row),node("span","",row.name),node("small","",bytes(row.size)));
+  },
+  additions:row=>changes.get(row.path)?.tags||[],
+  future:row=>changes.get(row.path)?.name,
+  chips:fileChips,slot:slotButton,page:activePage,
+  turn(step) {
+    const {page,total}=activePage();
+    palette.pages.set(scan.path,Math.max(0,Math.min(total-1,page+step)));
+  },
+  history:historyStep,canUndo:()=>pending.can_undo,canRedo:()=>pending.can_redo,
+  search:()=>searchTags(),searchOpen:()=>$("dialog").open,
+  count:()=>drafts.files.size,toggle:tag=>draft("toggle",tag),
+  restore(){
+    if (menu.parentElement===$("sequence") || !menu.isConnected) {menu.hidden=true;document.body.append(menu);}
+    render();details();status();scrollToFocus();view.focus({preventScroll:true});
   }
-  input.oninput=()=>{
-    ++inputVersion;
-    const tags=[...new Set([...scan.tags,...pending.tags])].filter(tag=>tagMatches(tag,input.value));
-    list.replaceChildren(...tags.slice(0,200).map(tag=>chip(tag,"",e=>add(tag,e.shiftKey))));
+});
+$("startSequence").onclick=()=>{
+  if (!sorter || busy || folders) return;
+  const ids=visibleIds().filter(id=>selection.size<2 || selection.has(id));
+  if (!ids.length) return;
+  menu.hidden=true;
+  sequence.open(ids.map(id=>scan.rows[id]),scan.rows[selection.size>1?ids[0]:focused]);
+};
+function searchTags(edit=false) {
+  if (!selection.size || folders || busy) return;
+  closeRing();
+  const ticket=sequence.ticket();
+  const input=textField(t("Find or create a tag","Найти или создать тег"));
+  const list=node("div","tag-options");
+  list.id="tag-options";
+  list.role="grid";
+  list.setAttribute("aria-label",t("Matching tags","Подходящие теги"));
+  input.role="combobox";
+  input.setAttribute("aria-label",input.placeholder);
+  input.setAttribute("aria-haspopup","grid");
+  input.setAttribute("aria-controls",list.id);
+  input.setAttribute("aria-autocomplete","list");
+  const current=node("div","chips tag-current");
+  const hint=node("small","",t("↑ ↓ choose · Enter add · Shift+Enter add another · Pin up to 6",
+    "↑ ↓ выбор · Enter добавить · Shift+Enter ещё · До 6 закреплённых"));
+  const message=node("span","tag-feedback");
+  message.role="status";
+  const submit=primary("",()=>choose(false));
+  const done=button(t("Done","Готово"),()=>modal.close());
+  let version=0, active=0, entries=[], lastQuery="";
+  const exists=()=>input.isConnected && $("dialog").open;
+  function highlight(i,scroll=false) {
+    active=Math.max(0,Math.min(entries.length-1,i));
+    const entry=entries[active];
+    submit.disabled=!entry;
+    submit.textContent=entry?.create?t("Create","Создать"):t("Add","Добавить");
+    for (const [index,line] of [...list.children].entries()) {
+      if (line.role!=="row") continue;
+      line.classList.toggle("active",index===active);
+      line.setAttribute("aria-selected",String(index===active));
+    }
+    input.setAttribute("aria-expanded",String(!!entry));
+    if (entry) {
+      input.setAttribute("aria-activedescendant","tag-option-"+active);
+      if (scroll) list.children[active].scrollIntoView({block:"nearest"});
+    } else input.removeAttribute("aria-activedescendant");
+  }
+  function redraw(reset=false) {
+    lastQuery=input.value;
+    const {matches,create}=suggestions(orderedTags(),input.value);
+    const states=selectedStates();
+    current.replaceChildren();
+    for (const [tag,{saved,added}] of states) {
+      if (saved) {
+        const el=badge(tag);
+        if (saved<selection.size) el.append(node("small","",saved+"/"+selection.size));
+        current.append(el);
+      }
+      if (added) current.append(extraChip(tag,async()=>{
+        await draft("remove",tag);
+        if (exists()) { redraw();input.focus(); }
+      }));
+    }
+    current.hidden=!current.childElementCount;
+    entries=matches.slice(0,200).map(tag=>({tag}));
+    if (create) entries.push({tag:create,create:true});
+    const fragment=document.createDocumentFragment();
+    for (const [i,entry] of entries.entries()) {
+      const {tag,create}=entry;
+      const row=node("div","line tag-option");
+      row.role="row";
+      const cell=node("div");
+      cell.role="gridcell";
+      cell.id="tag-option-"+i;
+      const b=button("",e=>add(tag,e.shiftKey || edit));
+      b.title=tag;
+      if (create) b.append(icon("plus"),node("span","",t("Create “","Создать «")+tag+t("”","»")));
+      else {
+        const {state}=slotState(tag,states);
+        b.dataset.tag=tag;
+        b.style.setProperty("--tone",tone(tag));
+        b.append(tagIcon(tag),node("span","",tag),node("small","",state));
+        b.oncontextmenu=e=>chooseIcon(tag,e);
+      }
+      cell.append(b);
+      row.append(cell);
+      if (!create) {
+        const pinned=palette.pins.includes(tag);
+        const pin=label(button("",()=>{
+          if (!palette.pin(tag)) {
+            message.textContent=t("Unpin one of the six tags first.","Сначала открепите один из шести тегов.");
+            return;
+          }
+          message.textContent=(pinned?t("Unpinned","Откреплено"):t("Pinned","Закреплено"))+" · "+tag;
+          redraw();sequence.refresh();draftBar();input.focus();
+        },"pin"),(pinned?t("Unpin","Открепить"):t("Pin","Закрепить"))+" · "+tag);
+        pressed(pin,pinned);
+        const pinCell=node("div");
+        pinCell.role="gridcell";
+        pinCell.append(pin);
+        row.append(pinCell);
+      }
+      fragment.append(row);
+    }
+    list.replaceChildren(fragment);
+    if (matches.length>200) list.append(node("small","",t("Narrow your search","Уточните поиск")));
+    if (reset) list.scrollTop=0;
+    highlight(reset?0:active);
+  }
+  async function add(tag,stay) {
+    if (!tag) return;
+    const previous=input.value;
+    if (stay) { input.value="";redraw(true);input.focus(); }
+    const submitted=++version;
+    try {
+      const result=await draft("add",tag);
+      if (!exists()) return;
+      if (!stay) {
+        modal.close();
+        feedback(assignmentMessage(result,tag,selection.size));
+        if (result.affected) sequence.afterAdd(ticket);
+      } else redraw();
+    } catch (reason) {
+      if (!exists()) return error(reason);
+      if (stay && submitted===version) { input.value=previous;redraw(true); }
+      error(reason);
+    }
+  }
+  function choose(stay) {
+    if (lastQuery!==input.value) redraw(true);
+    if (entries[active]) return add(entries[active].tag,stay || edit);
+  }
+  input.oninput=()=>{ ++version;$("problem")?.remove();redraw(true); };
+  input.onkeydown=e=>{
+    if (e.isComposing) return;
+    if (e.key==="Enter") { e.preventDefault();if (!e.repeat) choose(e.shiftKey); }
+    if (e.key==="ArrowDown" || e.key==="ArrowUp") {
+      e.preventDefault();highlight(active+(e.key==="ArrowDown"?1:-1),true);
+    }
   };
-  input.oninput();
-  input.onkeydown=e=>{ if(e.key==="Enter") add(input.value.trim(),e.shiftKey); };
-  showDialog(t("Add tag","Добавить тег"),[input,list,node("small","",t("Shift+Enter to add another","Shift+Enter, чтобы добавить ещё"))],[
-    primary(t("Add","Добавить"),()=>add(input.value.trim())),
-  ],"tag-search");
+  redraw(true);
+  showDialog((edit?t("Edit draft","Изменить черновик"):t("Add tag","Добавить тег"))+" · "+modeName(prefs.metadata,t),
+    [current,input,list,hint,message],[done,submit],"tag-search");
 }
 ring.onwheel=e=>{e.preventDefault();turnPage(Math.sign(e.deltaY));};
 ring.onclick=e=>{if(e.target===ring)closeRing();};
 function itemAt(e) { return e.target.closest("[data-id]"); }
+function ringTarget(e) {
+  return document.elementFromPoint(e.clientX,e.clientY)?.closest("#ring [data-target]");
+}
 view.onpointerdown=e=>{
   const el=itemAt(e);
   if (!el || e.button!==0 || busy) return;
@@ -1314,7 +1866,7 @@ window.addEventListener("pointermove",e=>{
   if (drag && ring.hidden && Math.hypot(e.clientX-drag.x,e.clientY-drag.y)>6) openRing();
   if (ring.hidden) return;
   hot?.classList.remove("hot");
-  hot=document.elementFromPoint(e.clientX,e.clientY)?.closest("#ring [data-target]");
+  hot=ringTarget(e);
   hot?.classList.add("hot");
 });
 window.addEventListener("pointerup",e=>{
@@ -1324,7 +1876,9 @@ window.addEventListener("pointerup",e=>{
     drag=null;
     return;
   }
-  const target=hot?.dataset.target;
+  // A page flip clears hot. Also verify the release point in case the final
+  // pointermove was coalesced or the pointer left the window.
+  const target=hot && hot===ringTarget(e) ? hot.dataset.target : undefined;
   closeRing();
   if (target==="search") searchTags();
   else if (target!==undefined) pickTag(ringTags[page*6+Number(target)]);
@@ -1344,11 +1898,13 @@ view.oncontextmenu=e=>{
   actions(e.clientX,e.clientY);
 };
 window.addEventListener("keydown",e=>{
+  if (e.isComposing || e.defaultPrevented) return;
   let key=e.key.toLowerCase();
   // Retain logical Latin shortcuts and use the physical keys on other layouts.
   if (!/^[a-z]$/.test(key) && /^Key[A-Z]$/.test(e.code)) key=e.code.slice(3).toLowerCase();
   if (e.code==="Slash" && !e.shiftKey) key="/";
-  if (key==="escape" && !menu.hidden) { e.preventDefault();menu.hidden=true;return; }
+  if (e.code==="BracketLeft" || e.code==="BracketRight") key=e.code==="BracketLeft"?"[":"]";
+  if (key==="escape" && !menu.hidden) { e.preventDefault();dismissMenu();return; }
   if ($("dialog").open) {
     if ($("dialog").classList.contains("viewer")) {
       if (["arrowleft","a"].includes(key)) stepViewer(-1);
@@ -1361,29 +1917,52 @@ window.addEventListener("keydown",e=>{
     closeRing();
     return;
   }
-  if (e.ctrlKey && key==="z" && !drag && !busy && !writing && e.target.tagName!=="INPUT" && (pending.files.length || draftJobs)) {
+  if (sequence.active()) { sequence.keydown(e,key);return; }
+  if (e.ctrlKey && (key==="z" || key==="y") && !drag && !busy && !writing && e.target.tagName!=="INPUT" &&
+      (pending.can_undo || pending.can_redo || draftJobs)) {
     e.preventDefault();
-    if (!reviewing) draft("undo").then(()=>{ if (!ring.hidden) drawRing(); });
+    historyStep(key==="z"?"undo":"redo");
     return;
   }
   if (!ring.hidden) {
+    if (!menu.hidden) return;
     e.preventDefault();
     if (key==="escape") closeRing();
+    else if (!drag && key==="tab") {
+      const controls=[...ring.querySelectorAll("button:not(:disabled)")];
+      const index=controls.indexOf(document.activeElement);
+      controls[(index+(e.shiftKey?-1:1)+controls.length)%controls.length].focus();
+    }
+    else if (!drag && !e.repeat && (key==="enter" || key===" ") && ring.contains(e.target)) e.target.click();
     else if (!drag && key==="/") searchTags();
     else if (key==="arrowleft" || key==="arrowright") turnPage(key==="arrowright"?1:-1);
-    else if (!drag && !e.repeat && /^[1-6]$/.test(key)) pickTag(ringTags[page*6+Number(key)-1]);
+    else if (!drag && !e.repeat && /^[1-6]$/.test(key)) {
+      const slot=ring.querySelector('[data-target="'+(Number(key)-1)+'"]');
+      slot?.focus({preventScroll:true});
+      slot?.click();
+    }
     return;
   }
+  // Keep the pending pointer gesture tied to the original selection.
+  if (drag) { e.preventDefault();return; }
   if (key==="f5" || (e.ctrlKey && key==="r")) { e.preventDefault(); if(!busy) $("refresh").click(); return; }
   if (key==="escape" && busy) return $("refresh").click();
   if (busy || !prefs.path) return;
   if (e.ctrlKey && key==="f") { e.preventDefault();menu.hidden=true;$("search").select();return; }
   if (e.ctrlKey && key==="o") { e.preventDefault();menu.hidden=true;$("open").click();return; }
+  if (e.ctrlKey && key==="m" && !e.altKey && !e.shiftKey) { e.preventDefault();$("storage").click();return; }
   if (e.ctrlKey && key==="t") { e.preventDefault();$("sorter").click();return; }
   if (e.target.tagName==="INPUT") return;
   if (e.altKey && key==="arrowleft") $("back").click();
   else if (e.altKey && key==="arrowright") $("forward").click();
-  else if (key==="t" && !e.repeat) openRing();
+  else if (sorter && !e.ctrlKey && !e.altKey && !e.metaKey && ["t","s","/"].includes(key)) {
+    // With an empty palette, T focuses the search input during this keydown.
+    e.preventDefault();
+    if (e.repeat) return;
+    if (key==="t") openRing();
+    else if (key==="s") $("startSequence").click();
+    else searchTags();
+  }
   else if (key==="f2" && selection.size===1) rename(scan.rows[[...selection][0]]);
   else if (key==="delete" && view.contains(e.target)) removeItems();
   else if (view.contains(e.target) && e.target.tagName!=="BUTTON") {
@@ -1425,11 +2004,12 @@ async function start() {
   $("settings").disabled=$("theme").disabled=false;
   document.querySelector(".workspace").inert=false;
   prefs.quality=localStorage.getItem("quality") || "balanced";
+  if (!prefs.total) prefs.metadata=localStorage.getItem("tagStorage")==="metadata";
   tiles=localStorage.getItem("view")==="tiles";
   pressed($("togglePreview"),true);
   if (innerWidth<1050) togglePreview();
   appearance();
-  setPending({files:prefs.files||[],tags:prefs.tags||[]});
+  setPending({files:prefs.files||[],tags:prefs.tags||[],can_undo:prefs.can_undo,can_redo:prefs.can_redo});
   return openHome();
 }
 
@@ -1449,14 +2029,125 @@ async function openHome() {
       const data=await request("preview",{id,size:"tile"});
       passed=!!view.querySelector("[data-id]") && data.url.startsWith("data:image/")
         && getComputedStyle($("sidebar")).borderRadius==="19px"
-        && await smokeSorter(id);
+        && await smokeSorter(id) && await smokeMetadata() && smokeMigrationRecovery();
     } finally { await invoke("smoke_complete",{passed}); }
     return;
+  }
+  if (scan.pending_migration && !$("dialog").open) {
+    showDialog(t("Interrupted rename or tag migration","Прерванное переименование или перенос тегов"),[
+      node("p","",t("Check the files to continue or roll back. You can reopen this review from the footer.",
+        "Проверьте файлы, чтобы продолжить перенос или откатить изменения. К проверке можно вернуться из нижней панели."))
+    ],[button(t("Later","Позже"),()=>modal.close()),primary(t("Check files","Проверить файлы"),reviewMigration)]);
   }
   if (prefs.installed) setTimeout(() => {
     if (!checkedForUpdates && localStorage.getItem("autoUpdates") !== "off")
       checkUpdate().catch(() => {}); // Only manual checks surface network errors.
   },2000);
+}
+
+// Exercise both confirmations and a blocked batch without touching any files.
+function smokeMigrationRecovery() {
+  const ui={node,button,primary,showDialog,close:()=>modal.close(),t};
+  const rows=[{folder:scan.path,source:"Тест [Фото].webp",target:"Тест.webp",
+    current:"Тест.webp",tags:["Фото"],status:"partial"}];
+  const selected=[];
+  migrationDialog({rows,direction:"to_metadata"},goal=>selected.push(goal),()=>{},ui);
+  if (!$("body").querySelector(".transfer-item")?.textContent.includes("Тест.webp")) return false;
+  $("actions").firstElementChild.click();
+  if (selected.length || $("actions").children.length!==2) return false;
+  $("actions").firstElementChild.click();
+  $("actions").lastElementChild.click();
+  $("actions").firstElementChild.click();
+  $("actions").lastElementChild.click();
+  migrationDialog({rows:[{folder:scan.path,error:"conflict",count:2}],direction:"to_names",blocked:true},
+    goal=>selected.push(goal),()=>selected.push("retry"),ui);
+  if ($("actions").querySelector(".danger") || !$("body").querySelector(".transfer-item .danger")) return false;
+  $("actions").lastElementChild.click();
+  migrationDialog({rows,direction:"rename"},goal=>selected.push(goal),()=>{},ui);
+  if ($("dialogTitle").textContent!==t("Interrupted rename","Прерванное переименование")) return false;
+  $("actions").lastElementChild.click();
+  modal.close();
+  return selected.join(",")==="after,before,retry,after";
+}
+
+// Exercise both migration previews and the native metadata index without writes.
+async function smokeMetadata() {
+  const photo=scan.rows.find(row=>row.name==="Тест [Фото].webp");
+  if (!photo || scan.rows.some(row=>row.name===".tagexplorer.json")) return false;
+  select(photo.id);
+  await review("to_metadata");
+  if (!$("body").querySelector(".review-tags mark")?.textContent.includes("Фото") ||
+      !$("body").textContent.includes(backupHint(t))) return false;
+  modal.close();
+  if ($("storage").textContent!==modeName(false,t)) return false;
+  const option=key=>$("body").querySelector('[data-storage="'+key+'"]');
+  const original=scan;
+  $("storage").click();
+  if (option("names")?.getAttribute("aria-pressed")!=="true" || !option("metadata").textContent.includes(backupHint(t)) ||
+      !option("metadata").querySelector(".move-warning") || option("names").querySelector(".move-warning")) return false;
+  option("names").click();
+  if (scan!==original || busy || $("dialog").open) return false;
+  include.add("Фото");
+  exclude.add("other");
+  types.add("image");
+  $("search").value="Тест";
+  await search();
+  window.dispatchEvent(new KeyboardEvent("keydown",{key:"ь",code:"KeyM",ctrlKey:true}));
+  await option("metadata").onclick();
+  for (let i=0;scan.background && !scan.loaded && i<150;i++) await delay(50);
+  if ($("storage").textContent!==modeName(true,t) || scan.tags.join("")!=="Тест" ||
+      include.size || exclude.size || !types.has("image") || $("search").value!=="Тест" ||
+      selection.size!==1 || !selection.has(focused) || scan.rows[focused].name!==photo.name ||
+      results.length!==1 || localStorage.getItem("tagStorage")!=="metadata") return false;
+  $("settings").click();
+  if ($("tagStorage")?.value!=="metadata" || !$("body").querySelector(".move-warning") ||
+      !$("body").textContent.includes(backupHint(t))) return false;
+  $("tagStorage").value="names";
+  $("tagStorage").onchange();
+  if ($("body").querySelector(".move-warning")) return false;
+  modal.close();
+  $("search").value="";
+  types.clear();
+  include.add("Тест");
+  await search();
+  if (results.length!==1 || scan.rows[results[0]].name!=="Ярлык.txt") return false;
+  select(results[0]);
+  await review("to_names");
+  if (!$("body").querySelector(".review-name mark") || !$("body").querySelector(".review-tags del")) return false;
+  modal.close();
+  await draft("add","example");
+  $("storage").click();
+  if (!option("names")?.disabled || !drafts.files.size) return false;
+  await $("actions").lastElementChild.onclick();
+  const valid=$("body").querySelector(".review-tags mark")?.textContent.includes("example");
+  modal.close();
+  await draft("discard");
+  if ($("checkMetadata").hidden || scan.metadata_check.issues!==1) return false;
+  await checkMetadata();
+  if (!$("body").querySelector(".move-warning")) return false;
+  const selectMatch=$("body").querySelector(".repair-row select");
+  if (!selectMatch || selectMatch.value!=="" || !$("actions").lastElementChild.disabled) return false;
+  const removeMissing=$("body").querySelector(".line .link");
+  if (!removeMissing) return false;
+  removeMissing.click();
+  if (selectMatch.value!=="forget" || $("actions").lastElementChild.disabled) return false;
+  selectMatch.value="";
+  selectMatch.onchange();
+  selectMatch.value="pick";
+  selectMatch.onchange();
+  const target=[...$("body").querySelectorAll(".repair-picker button")].find(b=>b.textContent==="Значок.png");
+  if (!target) return false;
+  target.click();
+  await $("actions").lastElementChild.onclick();
+  const repair=$("body").querySelector(".repair-confirm");
+  if (!repair || !repair.textContent.includes("Значок.png") || !repair.textContent.includes("Архив")) return false;
+  repair.querySelector("input").click();
+  if (!$("actions").lastElementChild.disabled) return false;
+  modal.close();
+  $("storage").click();
+  await option("names").onclick();
+  return valid && $("storage").textContent===modeName(false,t) && $("checkMetadata").hidden &&
+    scan.tags.join("")==="Фото" && localStorage.getItem("tagStorage")==="names" && !include.size;
 }
 
 // tools/smoke-desktop.py supplies two different images in a disposable profile.
@@ -1480,6 +2171,9 @@ async function smokeSorter(first) {
     return [$("sidebar"), $("preview")].every(p =>
       bounds(p).top === main.top && bounds(p).bottom === main.bottom);
   };
+  // At high Windows scaling the normal launch size can exceed the desktop.
+  // Allow a CSS pixel for rounding at fractional DPI.
+  if (innerWidth>screen.availWidth+1 || innerHeight>screen.availHeight+1) return false;
   if ($("caption").hidden || !aligned() || $("reveal").hidden ||
       bounds($("reveal")).bottom > bounds($("preview")).bottom) return false;
   if (innerWidth >= 830) {
@@ -1519,12 +2213,18 @@ async function smokeSorter(first) {
   const current=ring.querySelector("img");
   if (current.alt!==scan.rows[second].name || current.src===previous) return false;
   await pickTag(ringTags[0]);
-  const checked=()=>ring.querySelector('[data-target="0"] svg');
-  if (!checked() || pending.files.length!==1 || pending.files[0].path!==scan.rows[second].path) return false;
+  const checked=()=>ring.querySelector('[data-target="0"][aria-pressed=true]');
+  if (!checked() || drafts.files.size!==1 || !changes.has(scan.rows[second].path)
+      || ring.querySelector("img")!==current) return false;
   press("я","KeyZ",true);
-  await until(()=>!pending.files.length);
+  await until(()=>!drafts.files.size);
   if (ring.hidden || checked()) return false;
+  press("н","KeyY",true);
+  await until(()=>checked());
+  press("1","Digit1");
+  await until(()=>!drafts.files.size);
   press("Escape","Escape");
+  if (document.activeElement!==view || !await smokeSequence(first,second,press,until)) return false;
 
   // A keyboard undo may not invalidate a plan while Apply is preparing it.
   await draft("add","smoke");
@@ -1532,7 +2232,7 @@ async function smokeSorter(first) {
   press("z","KeyZ",true);
   await reviewJob;
   await draftQueue;
-  if (!$("dialog").open || !pending.files.length) return false;
+  if (!$("dialog").open || !drafts.files.size) return false;
   modal.close();
   await draft("undo");
 
@@ -1542,7 +2242,7 @@ async function smokeSorter(first) {
   press("Escape","Escape");
   press("z","KeyZ",true);
   await draftQueue;
-  if (pending.files.length || !tagMatches("ΟΣΑ","ΟΣ") || symbols.circle===tagIcon("").textContent) return false;
+  if (drafts.files.size || !tagMatches("ΟΣΑ","ΟΣ") || symbols.circle===tagIcon("").textContent) return false;
 
   // A late Shift+Enter response must not erase the next text.
   searchTags();
@@ -1553,7 +2253,7 @@ async function smokeSorter(first) {
   field.value="blue";
   field.dispatchEvent(new Event("input"));
   await draftQueue;
-  if (field.value!=="blue" || !pending.files[0]?.tags.includes("red")) return false;
+  if (field.value!=="blue" || !changes.get(scan.rows[second].path)?.tags.includes("red")) return false;
   modal.close();
   await draft("undo");
   select(first,{ctrlKey:true});
@@ -1658,6 +2358,82 @@ async function smokeSorter(first) {
   const last=$("body").querySelector("img");
   modal.close();
   return last.alt===scan.rows[second].name && last.naturalWidth>0;
+}
+// tools/smoke-desktop.py creates a fresh WebView profile, one tagged picture,
+// one untagged picture and a text file. No step in this test writes a filename.
+async function smokeSequence(first,second,press,until) {
+  const tag=scan.rows[first].tags[0], path=scan.rows[second].path;
+  const dialog=$("sequence");
+  const displayed=()=>dialog.querySelector(".sequence-stage h2")?.textContent;
+  const hasTag=()=>changes.get(path)?.tags.includes(tag);
+  const third=visibleIds().find(id=>id!==first && id!==second);
+  if (third===undefined) return false;
+  select(first);
+  select(second,{ctrlKey:true});
+  openRing();
+  if (ring.querySelector(".tag-slot").getAttribute("aria-pressed")!=="mixed") return false;
+  press("Tab","Tab");
+  if (document.activeElement.dataset.target!=="search") return false;
+  press("Escape","Escape");
+  press("ы","KeyS");
+  if (displayed()!==scan.rows[first].name || dialog.querySelector("progress").max!==2) return false;
+  dialog.querySelector(".sequence-finish").click();
+  await until(()=>!dialog.childElementCount);
+  select(first);
+  press("ы","KeyS");
+  if (!dialog.open || displayed()!==scan.rows[first].name) return false;
+  dialog.querySelectorAll("input")[1].click();
+  if (displayed()!==scan.rows[second].name) return false;
+  await until(()=>dialog.querySelector("img")?.naturalWidth>0);
+  press("/","Slash");
+  const input=$("body").querySelector("input");
+  input.value=tag.slice(0,2);
+  input.dispatchEvent(new Event("input"));
+  const pin=$("body").querySelector(".tag-option button[aria-pressed]");
+  pin.click();
+  if (palette.pins[0]!==tag) return false;
+  input.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true,cancelable:true}));
+  await until(()=>!$("dialog").open && hasTag());
+  if (!dialog.open || changes.get(path).tags.length!==1 || dialog.querySelector(".sequence-count").textContent.slice(-1)!=="1") return false;
+  dialog.querySelector(".badge.added button").click();
+  await until(()=>!drafts.files.size);
+  dialog.querySelectorAll("input")[0].click();
+  press("1","Digit1");
+  press("1","Digit1");
+  await until(()=>displayed()===scan.rows[third].name);
+  await draftQueue;
+  if (!hasTag()) return false;
+  press("ArrowLeft","ArrowLeft");
+  if (displayed()!==scan.rows[second].name) return false;
+  press(" ","Space");
+  if (displayed()!==scan.rows[third].name) return false;
+  dialog.querySelector(".sequence-finish").click();
+  await until(()=>!dialog.childElementCount);
+  if (focused!==third || !hasTag()) return false;
+  select(second);
+  editTags();
+  if (!$("dialog").classList.contains("tag-search") || !$("body").querySelector(".badge.added")) return false;
+  modal.close();
+  await draft("add","sample",{ids:[third]});
+  await review("draft");
+  const checks=$("body").querySelectorAll(".review-line input");
+  if (checks.length!==2 || !$("body").querySelector("mark")) return false;
+  checks[0].click();
+  $("body").querySelectorAll(".review-line button")[1].click();
+  await until(()=>$("body").querySelectorAll(".review-line").length===1);
+  if ($("body").querySelector(".review-line input").checked || !$("actions").lastChild.disabled) return false;
+  modal.close();
+  await draft("discard");
+  palette.pin(tag);
+  select(second);
+  await draft("add","typo");
+  openRing();
+  if (!ring.querySelector('[data-tag="typo"]')) return false;
+  await historyStep("undo");
+  if (ring.querySelector('[data-tag="typo"]')) return false;
+  press("Escape","Escape");
+  await draft("discard");
+  return !drafts.files.size && !pending.can_redo && !pending.can_undo;
 }
 for (const el of document.querySelectorAll("[data-icon]")) el.prepend(icon(el.dataset.icon));
 start();

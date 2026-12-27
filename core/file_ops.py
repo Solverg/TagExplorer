@@ -7,7 +7,7 @@ import hashlib
 import os
 import stat as stat_module
 import uuid
-from collections.abc import Iterator, Mapping, MutableMapping
+from collections.abc import Callable, Iterator, Mapping, MutableMapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -190,11 +190,13 @@ class BatchRenameError(FileOperationError):
         failed_operation: RenameOperation | None = None,
         rollback_errors: list[str] | None = None,
         restored: Mapping[Path, FileIdentity] | None = None,
+        unrestored: list[RenameOperation] | None = None,
     ) -> None:
         super().__init__(message)
         self.failed_operation = failed_operation
         self.rollback_errors = rollback_errors or []
         self.restored = restored or {}
+        self.unrestored = unrestored or []
 
 
 def validate_filename(name: str) -> None:
@@ -393,7 +395,10 @@ def safe_rename(operation: RenameOperation) -> FileIdentity:
         raise FileOperationError(f"Could not rename file: {exc}") from exc
 
 
-def execute_rename_plan(operations: list[RenameOperation]) -> None:
+def execute_rename_plan(
+    operations: list[RenameOperation], *, finalize: Callable[[], None] | None = None,
+    verified: Callable[[list[tuple[RenameOperation, FileIdentity]]], None] | None = None,
+) -> None:
     """Execute an all-or-rollback rename plan."""
     directory_sources = [op.source for op in operations if op.is_directory]
     directory_keys = {path_key(source) for source in directory_sources}
@@ -415,10 +420,15 @@ def execute_rename_plan(operations: list[RenameOperation]) -> None:
         for operation in operations:
             identity = safe_rename(operation)
             completed.append((operation, identity))
-    except (FileOperationError, FilenameValidationError) as exc:
+        if verified:
+            verified(completed)
+        if finalize:
+            finalize()
+    except (OSError, ValueError) as exc:
         if isinstance(exc, RenamePostcheckError):
             completed.append((operation, exc.identity))
         rollback_errors: list[str] = []
+        unrestored = []
         restored = PathMap[FileIdentity]()
         for done, identity in reversed(completed):
             rollback = RenameOperation(done.target, done.source, identity, done.is_directory)
@@ -427,6 +437,8 @@ def execute_rename_plan(operations: list[RenameOperation]) -> None:
                 # Only trust the identity checked via the held rename handle.
                 restored[done.source] = safe_rename(rollback)
             except (FileOperationError, FilenameValidationError) as rollback_exc:
+                # The verified destination can have a different ID on exFAT.
+                unrestored.append(replace(done, expected=identity))
                 rollback_errors.append(f"Could not restore '{done.target}' to '{done.source}': {rollback_exc}")
         message = str(exc)
         if completed and not rollback_errors:
@@ -436,6 +448,7 @@ def execute_rename_plan(operations: list[RenameOperation]) -> None:
             failed_operation=operation,
             rollback_errors=rollback_errors,
             restored=restored,
+            unrestored=unrestored,
         ) from exc
 
 

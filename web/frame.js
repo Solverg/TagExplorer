@@ -43,7 +43,7 @@ function physicalRect(element) {
 async function syncPanels() {
   scheduled = false;
   const floating = root.hasAttribute("data-floating");
-  const overlay = $("dialog").open || !$("menu").hidden || !$("ring").hidden || !$("notice").hidden;
+  const overlay = $("dialog").open || $("sequence").open || !$("menu").hidden || !$("ring").hidden || !$("notice").hidden;
   const layout = {
     panels: panels.filter(p => !p.hidden).map(physicalRect),
     maximize: overlay ? null : physicalRect($("maximize")),
@@ -116,6 +116,6 @@ export function initFrame() {
   const resize = new ResizeObserver(schedule);
   [...panels, $("maximize")].forEach(p => resize.observe(p));
   const overlay = new MutationObserver(schedule);
-  for (const id of ["dialog","menu","ring","notice"])
+  for (const id of ["dialog","sequence","menu","ring","notice"])
     overlay.observe($(id), {attributeFilter:["hidden","open"]});
 }

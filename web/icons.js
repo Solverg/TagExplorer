@@ -1,5 +1,8 @@
 // Stroke icons share the same 24 px view box. Only constant paths enter the SVG.
 const paths = {
+  redo: "M14 4l6 6-6 6M20 10H9a6 6 0 0 0-6 6v3",
+  sequence: "M3 5h14v14H3ZM21 6v12M8 9l5 3-5 3Z",
+  pin: "M15 3l6 6-4 1-4 5v4l-8-8h4l5-4ZM9 15l-6 6",
   left: "M15 5l-7 7 7 7", right: "M9 5l7 7-7 7", down: "M5 9l7 7 7-7",
   up: "M5 11l7-7 7 7M12 5v15", undo: "M9 5L4 10l5 5M4 10h10a6 6 0 016 6v3",
   refresh: "M20 11a8 8 0 10-2 6M20 5v6h-6",

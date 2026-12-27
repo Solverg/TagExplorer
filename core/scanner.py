@@ -11,6 +11,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from core.metadata import reserved
 from core.tags import parse_tags
 
 logger = logging.getLogger(__name__)
@@ -212,7 +213,7 @@ class FileScanner:
                     if should_cancel and should_cancel():
                         return
                     try:
-                        if not entry.is_file(follow_symlinks=False):
+                        if reserved(entry.name) or not entry.is_file(follow_symlinks=False):
                             continue
                         record = self._record_from_entry(entry, on_error)
                     except OSError as exc:
@@ -312,7 +313,7 @@ class FileScanner:
                                 if self._entry_is_reparse_point(entry, on_error):
                                     continue
                                 queue.append(entry.path)
-                            elif entry.is_file(follow_symlinks=False):
+                            elif not reserved(entry.name) and entry.is_file(follow_symlinks=False):
                                 record = self._record_from_entry(entry, on_error)
                                 if record is None:
                                     continue

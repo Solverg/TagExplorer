@@ -7,6 +7,7 @@
   <link rel="icon" href="app.ico">
   <link rel="stylesheet" href="vendor/glasskit/styles.css">
   <link rel="stylesheet" href="app.css">
+  <link rel="stylesheet" href="sorter.css">
   <script type="module" src="app.js"></script>
 </head>
 <body>
@@ -69,9 +70,11 @@
       </section>
       <section id="draft" class="line" hidden>
         <span id="hint"></span><div class="spacer"></div>
-        <button id="showFilters" data-icon="filter" title="Filters" data-ru="Фильтры"></button>
-        <button id="pick" data-icon="tag"><span data-ru="Теги (T)">Tags (T)</span></button>
+        <button id="showFilters" data-icon="filter" title="Filters" data-ru="Фильтры"><span></span></button>
+        <button id="startSequence" data-icon="sequence"><span data-ru="По одному">One by one</span></button>
+        <button id="pick" data-icon="tag"><span></span></button>
         <button id="undo" data-icon="undo" title="Undo (Ctrl+Z)" data-ru="Отменить (Ctrl+Z)"></button>
+        <button id="redo" data-icon="redo" title="Redo (Ctrl+Y)" data-ru="Повторить (Ctrl+Y)"></button>
         <button id="apply" class="gk-button" data-gk-variant="primary"></button>
       </section>
       <div id="columns" class="columns">
@@ -87,6 +90,9 @@
       <footer>
         <span id="status" role="status"></span>
         <div class="spacer"></div>
+        <button id="resumeMigration" data-icon="warning" title="Interrupted rename or tag migration" data-ru="Прерванное переименование или перенос тегов" hidden><span data-ru="Восстановить">Recover</span></button>
+        <button id="storage" class="link" data-icon="tag" aria-haspopup="dialog" aria-keyshortcuts="Control+M"><span></span><i data-icon="down"></i></button>
+        <button id="checkMetadata" class="link" hidden></button>
         <button id="warning" data-icon="warning" hidden></button>
         <button id="edit" data-icon="tag"><span data-ru="Изменить теги">Edit tags</span></button>
         <button id="more" data-icon="more" title="Actions" data-ru="Действия"></button>
@@ -100,13 +106,16 @@
       <button id="reveal" class="gk-button" data-icon="open" hidden><span data-ru="Показать в папке">Open location</span></button>
     </aside>
   </div>
+  <dialog class="gk-glass gk-modal" data-gk-material="dense" aria-labelledby="sequenceTitle" id="sequence"></dialog>
   <dialog class="gk-glass gk-modal" data-gk-material="dense" aria-labelledby="dialogTitle" id="dialog">
     <div class="line"><h2 id="dialogTitle"></h2><div class="spacer"></div><button id="close" data-icon="close" title="Close" data-ru="Закрыть"></button></div>
     <div id="body"></div>
     <div class="actions" id="actions"></div>
   </dialog>
   <div class="gk-glass" data-gk-material="dense" id="menu" hidden></div>
-  <div id="ring" hidden></div>
+  <div id="ring" role="dialog" aria-modal="true" hidden></div>
+  <div class="gk-glass" data-gk-material="dense" id="ringHint" hidden></div>
+  <div class="gk-glass" data-gk-material="dense" id="feedback" role="status" hidden></div>
   <div class="gk-glass" data-gk-material="dense" id="notice" role="alert" hidden></div>
 </body>
 </html>

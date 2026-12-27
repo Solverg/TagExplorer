@@ -6,9 +6,9 @@
 ![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)
 
 TagExplorer is a high-performance desktop file manager for Windows that uses
-tag-based navigation. Tags are embedded directly into file or folder names, for
-example `report [work][2024].pdf` or `Projects [work]`, so they survive copies, cloud sync, and moves
-without a hidden metadata database.
+tag-based navigation. By default it stores tags in file and folder names such as
+`report [work][2024].pdf` or `Projects [work]`. The Tauri desktop app can also
+keep names unchanged and store tags in a hidden file in each folder.
 
 ## Key Features
 
@@ -19,23 +19,174 @@ without a hidden metadata database.
   recursive scans.
 - Fast tag filtering with AND / OR logic plus NOT exclusions.
 - Batch tag editing with conflict-safe renames.
-- Drag-to-tag sorter in list and tile views, with optional symbols for tags.
+- Optional per-folder metadata and two-way migration between storage modes.
+- Drag-to-tag and one-by-one sorting with pinned tags and an editable draft.
 - Virtualized list and tile views for large folders.
 - Image and video previews using PyQt6 image readers and OpenCV.
 - Built-in full image viewer with keyboard navigation.
 - SQLCipher-backed local cache via `sqlcipher3-wheels`, with an explicit
   plaintext SQLite fallback warning when SQLCipher is unavailable.
 
+## Tag storage and migration
+
+Click **In names** or **In metadata** in the footer, or press **Ctrl+M**.
+Choose a mode to rescan the current folder. You can also change **Tag storage**
+in **Settings** and save. The choice applies to all folders and is remembered
+after a successful scan. Cancel the scan with **Esc** to keep the previous mode.
+
+Switching never transfers tags between names and metadata. Filters, the editor and the
+sorter use the active set. The switch clears tag filters and keeps the
+filename search, file types and selection of unchanged, visible items.
+If you have a draft, choose **Review draft** and apply or discard it before
+switching. If the new mode has no tags, the notification lets you switch back.
+
+The first saved tag creates a hidden UTF-8 `.tagexplorer.json` in the item's
+parent folder. Each file lists the tags of its immediate children, including
+subfolders. Removing the last entry removes the tag file. The JSON contains
+plain text and travels separately from the tagged files. **Include the hidden
+`.tagexplorer.json` from every folder** when copying, moving or backing up a
+collection. Keep each tag file beside the items it describes. Anyone with
+access to this file can read the names and tags. The SQLCipher cache can be
+rebuilt without losing these tags.
+
+To move existing tags, select files or folders, then right-click or open
+**Actions (…)**. Choose **Move tags to metadata** to remove bracket tags from
+names, or **Move tags to names** to add them and clear their metadata entries.
+Both commands merge with existing destination tags and keep distinct spellings.
+Review the final names and tags, uncheck any items to leave untouched, and
+confirm **Move**. Conflicts are shown before writing. The active storage mode
+stays the same. To view the destination tags, use the shortcut in the
+completion message or the footer. Use **Subfolders** and **Ctrl+A** to select
+all visible results across a tree. Migrate parent and child folder names in
+separate batches.
+
+TagExplorer updates the entries when it renames items or deletes files.
+The app refuses to overwrite an unreadable, unsupported or conflicting
+tag file. It replaces each JSON file atomically and attempts to undo a
+failed batch. Back up important collections before a large transfer.
+
+### If tags are missing or a save fails
+
+Click the warning count in the footer to reopen scan warnings and copy the
+affected paths. A folder with an unreadable tag file can appear untagged.
+
+- For an invalid file, keep a copy of the damaged JSON, repair it or restore
+  the matching backup, then press **F5**. Use a compatible version of TagExplorer
+  if the message identifies an unsupported format version.
+- Check read access to the file and write access to the containing folder.
+  If the tag file is intentionally read-only, keep the protection in place.
+- If a file is locked, wait for any other save to finish. If the volume is
+  full, free up space there. Retry the edit after resolving the problem.
+
+### Recovering an interrupted tag migration or rename
+
+Before the first change, TagExplorer records the checked items, their
+identities, original and proposed names, and both versions of each affected
+tag file. The journal covers **Move tags to metadata** and **Move tags to
+names**, including multi-folder selections and changes that need no rename.
+It also protects ordinary renames that need to update a metadata entry.
+In a mixed batch, only those tagged renames are journaled.
+It lives in `tag-migration.db` alongside the scan database in the current
+user's application data. It is independent of the cache and uses the same
+SQLCipher settings, with the same plaintext fallback. Keep this database
+and its SQLite journal files together until recovery is complete.
+
+On restart, choose **Check files** or open **Recover** in the footer
+from either storage mode. **Later** leaves the operation pending. The
+review compares the actual files and metadata with the saved plan. On
+exFAT the app also reads the selected files in full to verify their
+contents, since renames can change IDs. This can take time for large files.
+
+- **Continue** finishes the original selection and keeps completed changes.
+- **Roll back** returns the entire selection to its original names and
+  metadata, including items that already finished. Confirm the rollback
+  in the second dialog.
+- If a drive is offline, reconnect it at its original path. If both names
+  exist, an item was replaced or the JSON was edited independently, check
+  those files first, then choose **Check again**. The app keeps the journal
+  and blocks both actions while a conflict remains.
+
+Resolve the pending migration before starting another one or changing the
+affected folders in TagExplorer. Browsing and unrelated edits are still
+available. If recovery itself stops, reopen the same review. The journal
+contains no backup of the file contents and stays on the original computer
+when you copy a collection.
+
+### Checking metadata after changes in Explorer
+
+With **In metadata** selected, the file list appears first. Tags load in short
+batches, and the results of active filters can change while verification
+finishes. In Files view, Windows reports file name changes in the open
+folder. The app waits for a burst of changes to settle. It does not scan the
+disk while idle. Leaving the folder or switching to name mode stops the watch.
+**F5** checks again, including content edits and changes on volumes that do
+not support notifications.
+
+Automatic repairs only affect the open parent folder. **Subfolders** loads
+tags from other directories for display. Open those directories individually
+to repair them. A draft defers automatic writes. A pending migration, an
+incomplete scan or an unreadable tag file prevents them.
+
+* On NTFS a unique local file ID and matching creation time can identify a
+  rename. Multiple hard links require review.
+* On exFAT a new name must uniquely match a local entry by size, both
+  timestamps and a digest covering the entire file (1 byte to 48 KiB).
+  Larger files, ambiguous matches and folder renames require review.
+* When a local v2 file disappears without a candidate, its entry moves from
+  `items` to an optional `missing` section of the same JSON document. The app
+  saves all corrections in one atomic replacement. Recovery entries travel
+  with the collection. They can be restored on a verified match or reassigned
+  manually. Their tags stay out of the index while unresolved. Builds with a
+  strict two-field v2 reader cannot read documents containing `missing`.
+
+**Check** shows a warning count for unresolved entries and opens a review
+of immediate files and folders, including recovery entries. Suspected
+replacements and type changes do not inherit the old tags.
+
+1. Apply or discard any draft, then click **Check**. The default for every
+   entry is **Skip**. A matching ID or content sample is a suggestion.
+2. Choose a suggested name or **Choose in this folder** to search untagged
+   siblings of the same kind. For a changed document, **Keep tags here**
+   binds its tags to the current version. **Remove tag entry** discards
+   the saved tags without deleting the file. **Mark missing entries for
+   removal** selects missing entries in bulk and preserves individual choices.
+3. Select **Review**, verify the names and tags, uncheck any changes you
+   want to postpone, then choose **Apply**. The app checks the selected
+   objects and the tag file again before saving.
+
+New and edited entries use JSON version 2. The file includes volume, parent
+and item IDs, timestamps, size and a SHA-256 digest of up to 48 KiB of file
+content (beginning, middle and end for larger files). Version 1 remains
+readable by name and type. **Confirm copied and older entries** lets you
+review and bind them to current objects. Until then, legacy records cannot
+detect same-name replacements. Older builds that only support version 1
+cannot read version 2.
+
+On NTFS, an edit in place normally keeps its tags. On exFAT, IDs can change
+on rename or be reused. The app also compares samples of tagged files and
+may ask you to confirm edits. Only potential rename matches need content
+checks among untagged files in the background.
+Identical copies and changes outside sampled regions can be indistinguishable.
+Folder timestamps alone cannot establish a replacement.
+
+Copy the whole collection with its hidden JSON. In a different parent
+directory, matching files are recognised by name, size and sample, and
+subfolders by name and type. Confirm the copied entries to store local IDs.
+Moving or copying an individual file in Explorer leaves its metadata in the
+original folder. After a rescan the file is visible in its new folder, but
+filtering by its old tags will no longer find it there. TagExplorer does not
+track moves between folders.
+
 ## Tag Filtering
 
 Use the **Files / Folders** switch above the tag panel to change what
 is scanned and edited without restarting. Folder mode lists the subfolders of
-the current folder and reads tags only from their own names; tags in files
+the current folder and reads only the tags of those folders. Tags in files
 inside them do not affect the folder results. Double-click a folder to open
 it. Recursive mode includes subfolders at every level. The file-type filter is
 available only in file mode, and switching modes clears the active tag filters.
-Tag editing renames the selected folder, preserving its contents. A parent
-folder and its descendant must be edited in separate batches.
+In name mode, tag editing renames the selected folder, preserving its contents.
+A parent folder and its descendant must be renamed in separate batches.
 If a folder cannot be scanned, TagExplorer warns that the results are
 incomplete. Batch edits attempt to restore earlier names if a later rename
 fails; if restoration is not possible, the warning lists the affected paths.
@@ -66,23 +217,53 @@ In **Files** mode, select **Sorter** or press **Ctrl+T**. Use
 - Drag a file or a selection onto one of the six floating tags. Turn the
   mouse wheel while dragging to change pages. After a page change, move
   the pointer over the intended tag before releasing. **Esc** cancels a drag.
-- For several tags, select files and press **T**. Click tags or use **1–6**
-  clockwise from the top. Use the page arrows or the left and right keys.
-  **Esc** closes the ring and keeps the additions in the draft.
-- **All tags** or **/** opens search. Choose an existing tag or type a new
-  name and click **Add**. **Shift+Enter** adds a tag and keeps search
-  open. In a folder with no tags, **T** opens search directly.
-- The sorter remembers the page for each folder. Tags used in the sorter
-  stay available across folders for the current session. **Ctrl+Z** undoes
-  the most recent addition for the whole selection.
+- Press **T** to keep the ring open. Click a tag, press **1–6** clockwise
+  from the top, or use **Tab** and **Enter**. Hover or focus a tag to see
+  its full name. **← / →** change pages. **Esc** returns to the list.
+- A count such as **2 / 5** means two selected files already have the tag.
+  Choosing it fills in the other three. Once all five have it, choosing
+  it again removes only draft additions. A check marks saved tags and a
+  plus marks additions. Use the **×** on an addition to remove just that tag.
+- **All tags** or **/** opens search. **↑ / ↓** select a suggestion and
+  **Enter** adds it. Existing matches come first. Choose **Create** to
+  keep a shorter spelling. **Shift+Enter** keeps search open for more
+  tags. With no available tags, **T** opens search directly.
+- Pin up to six tags in search to keep them on the first page across
+  folders and restarts. The sorter remembers the page per folder during
+  the session. Unpinned tags used in the draft or applied during this
+  session are also available across folders. Undoing the last use of a
+  new, unpinned tag removes it from suggestions.
 
-**Apply** shows the old and proposed names across all folders. Confirm the
-checked rows to rename those files in place. Unchecked rows remain in the
-draft. The draft is kept in memory until you apply it, discard it, or close
-the app after confirming. Closing the ring or switching views is safe.
-If you rename a folder in TagExplorer, pending tags and undo history follow
-the files inside it. If you cancel the automatic scan after a rename or
-deletion, press **F5** to load the updated list.
+### One by one
+
+Choose **One by one** or press **S** in the sorter. The queue follows the
+visible order, starting at the current file. Selecting multiple files
+limits the queue to those files and starts with the first selected item
+in display order. Use **1–6** to toggle tags beside the
+preview, **[ / ]** for tag pages and **/** to search. **Space** or **→**
+moves forward. **←** goes back, including to tagged files for corrections.
+
+**Advance after adding** moves on after a successful addition. Leave it off
+to add multiple tags per file. **Skip tagged files** skips files with
+saved or pending tags on the way forward. Both options are remembered.
+**Done** or **Esc** returns to the list with the draft intact.
+
+### Review and apply
+
+**Ctrl+Z** undoes one draft action across the whole selection. **Ctrl+Y**
+redoes it. **Review** groups old and proposed names by folder and highlights
+the added tags. Check individual files, whole folders or **This folder only**.
+**Rename** changes only checked files in place. In metadata mode the review
+shows tag changes and **Save** leaves the filenames intact. Unchecked files stay in
+the draft. Use **×** or **Remove selected from draft** to drop changes.
+If several rows have errors, you can remove those conflicts together.
+Undo and redo only affect unapplied edits. Dropping a missing or replaced
+file also clears its history to protect any new file at the same path.
+
+The draft stays in memory until you apply it, discard it, or confirm closing
+the app. If you rename a folder in TagExplorer, pending tags and history
+follow the files inside it. If you cancel the automatic scan after a rename
+or deletion, press **F5** to load the updated list.
 
 Right-click a tag in the filter panel, tag editor, search results, or the
 ring opened with **T** to choose a symbol. **No icon** removes it. Symbols
@@ -252,6 +433,7 @@ Run these before building or publishing:
 ```powershell
 $env:QT_QPA_PLATFORM = 'offscreen'
 python -m unittest discover -s tests -v
+node --test tests/sorter.test.mjs
 cargo test --locked --manifest-path src-tauri/Cargo.toml
 python tools/smoke-desktop.py
 python tools/smoke-installer.py
@@ -259,7 +441,9 @@ python tools/smoke-installer.py
 
 Run both smoke tests after building. The desktop check launches a hidden
 WebView2 with a disposable profile and verifies search, thumbnail decoding,
-the sorter's selected image with the preview pane hidden and Ctrl+Z in the ring.
+the sorter ring, pinned tags, one-by-one navigation, draft history, storage
+switching and recovery dialogs. It verifies that the original test files and
+tag file remain unchanged.
 The installer smoke test builds an isolated non-admin test variant. It does
 not replace the manual administrator/UAC and real 1.2.0 update checks below.
 
@@ -367,6 +551,29 @@ You can configure the default tag position via
 `Options > Tags at the beginning`.
 
 ## Stress Testing
+
+Run the metadata test once on each volume. Choose an existing directory on
+NTFS and another on exFAT. The script creates a temporary collection under
+each specified directory, uses an isolated cache and removes its own test
+data when finished. It prints the actual filesystem and elapsed times.
+
+```powershell
+python tools/stress-metadata.py --root "$env:TEMP"
+python tools/stress-metadata.py --root "E:/"
+```
+
+The defaults are 10,000 files, 3,000 distinct tags and 41 directories over
+five nested levels. The test checks v1 reads, a batch edit that creates v2
+entries, mode switching, migration in both directions for one item per folder,
+and the final paths, tags and file contents. For a quick check, add
+`--files 100 --tags 30`. Large batches can take several minutes on exFAT.
+
+For the active-folder test, add `--background --files 1000 --tags 300`.
+It checks progressive loading, 100 idle checks without enumeration or tag
+file I/O, and a burst of external renames and deletions. It verifies the
+resulting tags and counts sample reads and atomic JSON replacements.
+
+For a separate, manual check of the name-based UI, run
 
 ```powershell
 python stress_test.py

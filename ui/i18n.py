@@ -137,6 +137,48 @@ RU = {
     'Could not save the theme, language or tag position. These settings may reset on restart.':
         'Не удалось сохранить тему, язык или положение тегов. После перезапуска они могут сброситься.',
     'Apply or discard pending tags first.': 'Сначала примените или сбросьте изменения тегов.',
+    'Tag file is too large.': 'Файл тегов слишком большой.',
+    'Resolve the interrupted tag migration first.': 'Сначала завершите или отмените прерванный перенос тегов.',
+    'Cannot read the migration journal. The original journal was kept.': 'Не удалось прочитать журнал переноса. Исходный журнал сохранён.',
+    'Migration journal is busy or unreadable. Try again.': 'Журнал переноса занят или недоступен. Повторите попытку.',
+    'Migration state changed. Review it again.': 'Состояние переноса изменилось. Проверьте его ещё раз.',
+    'The item changed after migration started.': 'Объект изменился после начала переноса.',
+    'Resolve the conflicts and check the migration again.': 'Устраните конфликты и проверьте перенос ещё раз.',
+    'Could not save migration progress.': 'Не удалось записать ход переноса в журнал.',
+    'Both names are occupied.': 'Оба имени заняты.',
+    'Neither name was found.': 'Объект не найден ни под одним из двух имён.',
+    'The original migration folder is unavailable or was replaced.': 'Исходная папка переноса недоступна или заменена.',
+    'The tag file was edited outside the migration.': 'Файл тегов изменён вне переноса.',
+    "Check metadata in the parent folder before editing '{path}'.": 'Откройте родительскую папку и проверьте метаданные «{path}».',
+    'The folder or its tags changed. Check metadata again.': 'Папка или теги изменились. Проверьте метаданные ещё раз.',
+    'Invalid metadata repair selection.': 'Проверьте выбор записей и новых привязок.',
+    'Ambiguous names in this folder. Cannot verify metadata.': 'В папке есть неразличимые имена. Проверка метаданных невозможна.',
+    'Tags changed since they were read. Refresh and try again.': 'Теги изменились после чтения. Обновите список и повторите попытку.',
+    'This name is reserved for tag storage.': 'Это имя зарезервировано для хранения тегов.',
+    'Cannot migrate these tags without changing their spelling.': 'Перенос изменит написание тегов. Сначала проверьте имя.',
+    "Invalid tag file '{path}'. Keep a copy, repair the JSON or restore a backup, then press F5.":
+        'Неверный формат файла тегов «{path}». Сохраните копию, исправьте JSON или восстановите файл из резервной копии и нажмите F5.',
+    "Unsupported tag file version {version} in '{path}'. Open it in a compatible version of TagExplorer.":
+        'Версия {version} файла тегов «{path}» не поддерживается. Откройте коллекцию в совместимой версии TagExplorer.',
+    "Cannot read tag file '{path}'. Check read access and press F5.":
+        'Не удалось прочитать файл тегов «{path}». Проверьте права на чтение и нажмите F5.',
+    "Cannot write tag file '{path}'. Check folder write access and whether the file or drive is read-only.":
+        'Не удалось записать файл тегов «{path}». Проверьте права на запись в папку и защиту файла или диска от записи.',
+    "Tag file '{path}' is read-only. To edit it, clear Read-only in Properties and retry.":
+        'Файл тегов «{path}» доступен только для чтения. Для записи снимите флажок «Только чтение» в свойствах файла и повторите попытку.',
+    "Tag file '{path}' is locked. Close other editors or wait for the current save, then retry.":
+        'Файл тегов «{path}» занят. Закройте другие редакторы или дождитесь конца записи и повторите попытку.',
+    "Not enough space to save '{path}'. Free up disk space and retry.":
+        'Недостаточно места для сохранения «{path}». Освободите место на диске и повторите попытку.',
+    "Tag file '{path}' exceeds 32 MiB. Restore a smaller backup and press F5.":
+        'Файл тегов «{path}» превышает 32 МиБ. Восстановите резервную копию меньшего размера и нажмите F5.',
+    'The tag file would exceed 32 MiB. Reduce the number or length of tags in this folder.':
+        'Размер файла тегов превысит 32 МиБ. Уменьшите количество или длину тегов в этой папке.',
+    "Cannot read tag file '{path}': {error}": 'Не удалось прочитать файл тегов «{path}». {error}',
+    "Cannot save tag file '{path}': {error}": 'Не удалось сохранить файл тегов «{path}». {error}',
+    "Could not restore tag file '{path}': {error}": 'Не удалось восстановить файл тегов «{path}». {error}',
+    "Tag entry already exists for '{name}'.": 'Для «{name}» уже существует запись в файле тегов.',
+    'Tag entry belongs to a different item type: {path}': 'Запись в файле тегов относится к другому типу элемента «{path}».',
     'Selection expired. Refresh and try again.': 'Выделение устарело. Обновите список и повторите попытку.',
     'Name changed since it was scanned. Review the current name first.': 'Имя изменилось после сканирования. Проверьте текущее имя.',
     'The rename plan expired. Review the changes again.': 'План переименования устарел. Проверьте изменения ещё раз.',

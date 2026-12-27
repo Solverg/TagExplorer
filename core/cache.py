@@ -860,6 +860,11 @@ class FileCache:
                     modified_time_ns=excluded.modified_time_ns,
                     device_id=excluded.device_id,
                     inode=excluded.inode
+                WHERE (files.folder, files.filename, files.tags, files.modified_time, files.file_type,
+                       files.size, files.modified_time_ns, files.device_id, files.inode)
+                   IS NOT (excluded.folder, excluded.filename, excluded.tags, excluded.modified_time,
+                           excluded.file_type, excluded.size, excluded.modified_time_ns,
+                           excluded.device_id, excluded.inode)
                 """,
                 data,
             )
